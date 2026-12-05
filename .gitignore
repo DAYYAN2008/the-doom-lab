@@ -1,0 +1,8 @@
+vizdoom_env/
+.venv/
+build/
+*.c
+*.pyd
+*.so
+__pycache__/
+_vizdoom.ini
