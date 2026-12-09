@@ -1,4 +1,4 @@
-# Project Status (`AI Project`)
+# Project Status (`THE DOOM LAB`)
 
 Current snapshot of the workspace, active ViZDoom configuration, player abilities, maps/difficulties, and execution flow.
 
@@ -78,4 +78,7 @@ From `c:\Users\yaaas\Desktop\AI Project` in PowerShell:
 ```powershell
 .\vizdoom_env\Scripts\Activate.ps1
 python main.py
+```
+```powershell
+.\vizdoom_env\Scripts\python.exe main.py
 ```
