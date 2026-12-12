@@ -6,17 +6,25 @@ cnp.import_array()
 
 cpdef list decide_action(
     cnp.ndarray[cnp.uint8_t, ndim=3] screen_buf,
+    cnp.ndarray[cnp.uint8_t, ndim=2] depth_buf,
+    cnp.ndarray[cnp.uint8_t, ndim=2] labels_buf,
     cnp.ndarray[cnp.float64_t, ndim=1] game_vars,
     int step,
 ):
-    if screen_buf is None or game_vars is None:
-        raise ValueError("screen_buf and game_vars must not be None")
+    if screen_buf is None or depth_buf is None or labels_buf is None or game_vars is None:
+        raise ValueError("screen_buf, depth_buf, labels_buf, and game_vars must not be None")
 
     cdef int h = screen_buf.shape[0]
     cdef int w = screen_buf.shape[1]
     cdef int c = screen_buf.shape[2]
     if h <= 0 or w <= 0 or c < 3:
         raise ValueError("screen_buf must have shape (H, W, >=3) with H > 0 and W > 0")
+    if depth_buf.shape[0] != h or depth_buf.shape[1] != w:
+        raise ValueError("depth_buf must have shape (H, W) matching screen_buf")
+    if labels_buf.shape[0] != h or labels_buf.shape[1] != w:
+        raise ValueError("labels_buf must have shape (H, W) matching screen_buf")
+    if game_vars.shape[0] <= 0:
+        raise ValueError("game_vars must be non-empty")
 
     if step < 0:
         step = 0
@@ -42,7 +50,8 @@ cpdef list decide_action(
                 target_hits += 1
                 target_x_sum += x
 
-    # Actions: [FWD, BACK, TURN_L, TURN_R, STRAFE_L, STRAFE_R, ATTACK, SPEED]
+    # Actions: [MOVE_FORWARD, MOVE_BACKWARD, TURN_LEFT, TURN_RIGHT,
+    #           MOVE_LEFT, MOVE_RIGHT, ATTACK, USE, SPEED]
     cdef int fwd = 1
     cdef int back = 0
     cdef int turn_l = 0
@@ -50,6 +59,7 @@ cpdef list decide_action(
     cdef int strafe_l = 0
     cdef int strafe_r = 0
     cdef int attack = 0
+    cdef int use = 0
     cdef int speed = 1
 
     cdef int avg_x
@@ -72,4 +82,4 @@ cpdef list decide_action(
         elif (step % 180) > 155:
             strafe_r = 1
 
-    return [fwd, back, turn_l, turn_r, strafe_l, strafe_r, attack, speed]
+    return [fwd, back, turn_l, turn_r, strafe_l, strafe_r, attack, use, speed]
