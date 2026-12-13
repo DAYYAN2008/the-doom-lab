@@ -96,9 +96,15 @@ def run_agent(
    frame_skip=1,
    max_steps=0,
    episode_timeout=10500,
+   watch=False,
 ):
    if frame_skip < 1:
       raise ValueError("frame_skip must be >= 1")
+
+   if watch:
+      window_visible = True
+      resolution = "800x600"
+      frame_skip = 1
 
    game = create_agent_game(
       wad_path=wad_path,
@@ -112,11 +118,12 @@ def run_agent(
       for ep in range(episodes):
          print(
             f"Agent episode {ep + 1}/{episodes} — Map: {map_name}, Skill: {skill}, "
-            f"Res: {resolution}, Visible: {window_visible}, FrameSkip: {frame_skip}"
+            f"Res: {resolution}, Visible: {window_visible}, FrameSkip: {frame_skip}, Watch: {watch}"
          )
          game.new_episode()
          step = 0
          total_reward = 0.0
+         map_reset = False
 
          while not game.is_episode_finished():
             if max_steps > 0 and step >= max_steps:
@@ -134,6 +141,17 @@ def run_agent(
             if screen_buf is None or depth_buf is None or labels_buf is None:
                raise RuntimeError("Expected screen, depth, and labels buffers to be populated")
 
+            if not map_reset:
+               agent_logic.reset_occupancy_map(float(game_vars[2]), float(game_vars[3]))
+               map_reset = True
+
+            agent_logic.update_occupancy_map(
+               np.ascontiguousarray(depth_buf),
+               np.ascontiguousarray(labels_buf),
+               state.labels,
+               game_vars,
+            )
+
             if step == 0:
                print(
                   f"  Initial obs — screen: {screen_buf.shape} {screen_buf.dtype}, "
@@ -149,11 +167,16 @@ def run_agent(
                )
 
             total_reward += game.make_action(action, frame_skip)
+            if watch:
+               time.sleep(1.0 / 35.0)
             step += 1
 
+         stats = agent_logic.get_occupancy_stats()
          print(
             f"Episode {ep + 1} finished after {step} steps. "
-            f"Total reward: {total_reward:.2f} (engine total: {game.get_total_reward():.2f})"
+            f"Total reward: {total_reward:.2f} (engine total: {game.get_total_reward():.2f}) | "
+            f"Map coverage — free: {stats['free_cells']}, occupied: {stats['occupied_cells']}, "
+            f"unknown: {stats['unknown_cells']}"
          )
    except KeyboardInterrupt:
       print("\nStopped agent run.")
@@ -238,6 +261,11 @@ def parse_args():
       help="Show game window during agent mode (headless by default)",
    )
    parser.add_argument(
+      "--watch",
+      action="store_true",
+      help="Real-time watch mode (800x600 visible, frame_skip=1, ~35 FPS)",
+   )
+   parser.add_argument(
       "--frame-skip",
       type=int,
       default=1,
@@ -274,9 +302,10 @@ if __name__ == "__main__":
          map_name=args.map_name,
          skill=args.skill,
          episodes=args.episodes,
-         resolution=args.res or "160x120",
-         window_visible=args.visible,
-         frame_skip=args.frame_skip,
+         resolution="800x600" if args.watch else (args.res or "160x120"),
+         window_visible=True if args.watch else args.visible,
+         frame_skip=1 if args.watch else args.frame_skip,
          max_steps=args.max_steps,
          episode_timeout=args.episode_timeout,
+         watch=args.watch,
       )
