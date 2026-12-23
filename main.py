@@ -27,6 +27,7 @@ AGENT_BUTTONS = [
    vzd.Button.ATTACK,
    vzd.Button.USE,            # Open doors / press switches
    vzd.Button.SPEED,          # Run / sprint
+   vzd.Button.TURN_LEFT_RIGHT_DELTA,  # Precise continuous horizontal turning (deg; +right, -left)
 ]
 
 GAME_VARIABLES = [
@@ -444,6 +445,18 @@ def classify_episode_outcome(game, episode_timeout, stopped_by_max_steps=False, 
    return "timeout"
 
 
+def _create_watch_display(display_size=(800, 600)):
+   """Initialize a scaled pygame window for --watch mode while ViZDoom runs at benchmark resolution."""
+   os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+   import pygame
+
+   pygame.init()
+   screen = pygame.display.set_mode(display_size)
+   pygame.display.set_caption("THE DOOM LAB — Watch (160x120 -> 800x600)")
+   clock = pygame.time.Clock()
+   return pygame, screen, clock
+
+
 def run_agent(
    wad_path="freedoom2.wad",
    map_name="map01",
@@ -458,6 +471,7 @@ def run_agent(
    save_map=None,
    exit_goal=None,
    route_path=None,
+   seed=None,
 ):
    if frame_skip < 1:
       raise ValueError("frame_skip must be >= 1")
@@ -480,10 +494,16 @@ def run_agent(
       else:
          agent_logic.clear_exit_goal()
 
+   watch_display_size = (800, 600)
+   pg = None
+   pg_screen = None
+   pg_clock = None
    if watch:
-      window_visible = True
-      resolution = "800x600"
+      # Keep ViZDoom at benchmark resolution & headless so buffers/logic match --benchmark identically;
+      # only scale up the rendered frame in a separate 800x600 display window.
+      window_visible = False
       frame_skip = 1
+      pg, pg_screen, pg_clock = _create_watch_display(watch_display_size)
 
    game = create_agent_game(
       wad_path=wad_path,
@@ -494,10 +514,16 @@ def run_agent(
       episode_timeout=episode_timeout,
    )
    try:
+      user_closed = False
       for ep in range(episodes):
+         ep_seed = (seed + ep) if seed is not None else None
+         if ep_seed is not None:
+            game.set_seed(ep_seed)
+         seed_str = f", Seed: {ep_seed}" if ep_seed is not None else ""
+         watch_str = f"True (display {watch_display_size[0]}x{watch_display_size[1]})" if watch else "False"
          print(
-            f"Agent episode {ep + 1}/{episodes} — Map: {map_name}, Skill: {skill}, "
-            f"Res: {resolution}, Visible: {window_visible}, FrameSkip: {frame_skip}, Watch: {watch}"
+            f"Agent episode {ep + 1}/{episodes} — Map: {map_name}, Skill: {skill}{seed_str}, "
+            f"LogicRes: {resolution}, Visible: {window_visible}, FrameSkip: {frame_skip}, Watch: {watch_str}"
          )
          game.new_episode()
          step = 0
@@ -506,12 +532,23 @@ def run_agent(
          trajectory = []
          last_angle = 0.0
          last_tic = 0
+         last_hp = 100.0
          stopped_by_max_steps = False
 
          while not game.is_episode_finished():
             if max_steps > 0 and step >= max_steps:
                stopped_by_max_steps = True
                break
+
+            if watch:
+               for event in pg.event.get():
+                  if event.type == pg.QUIT or (
+                     event.type == pg.KEYDOWN and event.key == pg.K_ESCAPE
+                  ):
+                     user_closed = True
+                     break
+               if user_closed:
+                  break
 
             state = game.get_state()
             if state is None:
@@ -522,6 +559,7 @@ def run_agent(
             depth_buf = state.depth_buffer
             labels_buf = state.labels_buffer
             game_vars = np.asarray(state.game_variables, dtype=np.float64)
+            last_hp = float(game_vars[0])
 
             if screen_buf is None or depth_buf is None or labels_buf is None:
                raise RuntimeError("Expected screen, depth, and labels buffers to be populated")
@@ -557,20 +595,34 @@ def run_agent(
                   f"Action length mismatch: got {len(action)}, expected {len(AGENT_BUTTONS)}"
                )
 
-            total_reward += game.make_action(action, frame_skip)
             if watch:
-               time.sleep(1.0 / 35.0)
+               h, w, _ = screen_buf.shape
+               frame_surf = pg.image.frombuffer(
+                  np.ascontiguousarray(screen_buf), (w, h), "RGB"
+               )
+               scaled_surf = pg.transform.scale(frame_surf, watch_display_size)
+               pg_screen.blit(scaled_surf, (0, 0))
+               pg.display.flip()
+               if step % 5 == 0:
+                  pg.display.set_caption(
+                     f"THE DOOM LAB — Watch ({w}x{h} -> {watch_display_size[0]}x{watch_display_size[1]}) | "
+                     f"Tic {last_tic} | HP {int(last_hp)} | Ammo {int(game_vars[1])}"
+                  )
+               pg_clock.tick(35)
+
+            total_reward += game.make_action(action, frame_skip)
             step += 1
 
          stats = agent_logic.get_occupancy_stats()
          outcome = classify_episode_outcome(
-            game, episode_timeout, stopped_by_max_steps=stopped_by_max_steps
+            game, episode_timeout, stopped_by_max_steps=stopped_by_max_steps, interrupted=user_closed
          )
          ep_tics = int(game.get_episode_time())
          if ep_tics <= 0 and last_tic > 0:
             ep_tics = last_tic
+         final_hp = 0.0 if outcome == "death" else last_hp
          print(
-            f"Episode {ep + 1} finished after {step} steps ({ep_tics} tics, outcome: {outcome}). "
+            f"Episode {ep + 1} finished after {step} steps ({ep_tics} tics, outcome: {outcome}, hp: {final_hp:.1f}). "
             f"Total reward: {total_reward:.2f} (engine total: {game.get_total_reward():.2f}) | "
             f"Map coverage — free: {stats['free_cells']}, raw_occ: {stats['raw_occupied_cells']}, "
             f"inflated: {stats['inflated_cells']}, unknown: {stats['unknown_cells']}"
@@ -591,10 +643,14 @@ def run_agent(
             rstate = agent_logic.get_route_debug_state()
             if rstate["failures"]:
                print(f"  Route failure points ({len(rstate['failures'])}): {rstate['failures']}")
+         if user_closed:
+            break
    except KeyboardInterrupt:
       print("\nStopped agent run.")
    finally:
       game.close()
+      if pg is not None:
+         pg.quit()
 
 
 def run_benchmark(
@@ -854,7 +910,6 @@ def create_manual_game(
       game.set_available_buttons(
          AGENT_BUTTONS
          + [
-            vzd.Button.TURN_LEFT_RIGHT_DELTA,  # Horizontal mouse turning
             vzd.Button.LOOK_UP_DOWN_DELTA,     # Vertical mouse look (ZDoom/Freedoom)
             vzd.Button.JUMP,
          ]
@@ -978,8 +1033,8 @@ def parse_args():
    parser.add_argument(
       "--seed",
       type=int,
-      default=1000,
-      help="Base seed for --benchmark mode (default: 1000)",
+      default=None,
+      help="Episode seed (defaults to 1000 in --benchmark mode; optional in normal/--watch mode)",
    )
    parser.add_argument(
       "--save-map",
@@ -1020,7 +1075,7 @@ def parse_args():
    parser.add_argument(
       "--watch",
       action="store_true",
-      help="Real-time watch mode (800x600 visible, frame_skip=1, ~35 FPS)",
+      help="Real-time watch mode (runs agent logic at benchmark 160x120 res, scales display to 800x600 at ~35 FPS)",
    )
    parser.add_argument(
       "--frame-skip",
@@ -1058,7 +1113,7 @@ if __name__ == "__main__":
    elif args.benchmark > 0:
       run_benchmark(
          n_episodes=args.benchmark,
-         base_seed=args.seed,
+         base_seed=1000 if args.seed is None else args.seed,
          wad_path=args.wad,
          map_name=args.map_name,
          skill=args.skill,
@@ -1077,8 +1132,8 @@ if __name__ == "__main__":
          map_name=args.map_name,
          skill=args.skill,
          episodes=args.episodes,
-         resolution="800x600" if args.watch else (args.res or "160x120"),
-         window_visible=True if args.watch else args.visible,
+         resolution=args.res or "160x120",
+         window_visible=args.visible,
          frame_skip=1 if args.watch else args.frame_skip,
          max_steps=args.max_steps,
          episode_timeout=args.episode_timeout,
@@ -1086,4 +1141,5 @@ if __name__ == "__main__":
          save_map=args.save_map,
          exit_goal=args.exit_goal,
          route_path=args.route,
+         seed=args.seed,
       )

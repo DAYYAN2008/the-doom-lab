@@ -17,7 +17,8 @@ Current snapshot of the workspace, active ViZDoom configuration, calibrated sens
   - **Phase 2 — Part 2 (Real-Time Watch Mode, Cython 2D Occupancy Grid, Diagnostics & Benchmarking): Complete** — Added `--watch` real-time playback (`800x600`, `frame_skip=1`, ~35 FPS), `--save-map PATH` pure-Python PNG nav-grid visualizer, `--manual --log-csv PATH` telemetry logging, and `--benchmark N` seeded evaluation runner in [main.py](file:///c:/Users/yaaas/Desktop/AI%20Project/main.py).
   - **Phase 2 — Part 3 (Stage A Map Accuracy Fixes & Stage B Cython Frontier Exploration + A*): Complete** — Diagnosed and fixed visited-vs-occupied map conflicts in [agent_logic.pyx](file:///c:/Users/yaaas/Desktop/AI%20Project/agent_logic.pyx) (`wall_sat`, `DEPTH_OFFSET=1.0`, `max_d` on `[0.42, 0.52]`, `CELL_SIZE=16.0`, visited-cell safeguard, free-only inflation) and implemented Cython frontier clustering, binary-heap 8-connected A* (no corner cutting), lookahead path follower, stuck/door `USE` recovery, and debug PNG overlays.
   - **Phase 2 — Part 4 (Combat Override, Pickup Memory, Optional `--exit X Y` Goal): Complete** — Expanded grid to `320x320` (`5120x5120` Doom units) to cover full `map01` bounds from [run1.csv](file:///c:/Users/yaaas/Desktop/AI%20Project/run1.csv). Added living-monster combat override (ignores pickups, corpses, projectiles, and self; aims at nearest threat, fires only when aligned, strafes while fighting, and resumes previous goal), seen health/ammo pickup memory and A* pathing when `health < 55` or `ammo < 15`, and optional `--exit X Y` CLI goal in [main.py](file:///c:/Users/yaaas/Desktop/AI%20Project/main.py) (`set_exit_goal` / `clear_exit_goal`). Eliminated all benchmark deaths (`5/5 -> 0/5`).
-  - **Phase 2 — Part 5 (`--route` Replay & Permanent Window-Frontier Blacklist): Complete** — Added `--route CSV_PATH` mode in [main.py](file:///c:/Users/yaaas/Desktop/AI%20Project/main.py) and [agent_logic.pyx](file:///c:/Users/yaaas/Desktop/AI%20Project/agent_logic.pyx) while keeping default exploration mode unchanged. Extracts merged door/exit `USE` actions `(x, y, angle)` and simplifies trails via `<=16`-unit self-loop shortcutting + `8`-unit RDP (`11,856.6 -> 7,642.1` units, `81` waypoints, `4` doors + exit switch). Runs with `SPEED` held and `64`-unit lookahead, faces logged door angles, presses/releases `USE`, verifies opening via center-band depth (with nudge/retry), A* rejoins the route after combat/pickup detours without skipping required doors, backs up/replans on stalls with failure-waypoint logging, and permanently blacklists window-blocked frontiers in exploration mode. Achieved **`5/5` (`100%`) completions**, **`0/5` deaths**, and **`1,636.8` mean tics** (`-1,007.2` vs `2,644` human reference).
+  - **Phase 2 — Part 5 (`--route` Replay & Permanent Window-Frontier Blacklist): Complete** — Added `--route CSV_PATH` mode in [main.py](file:///c:/Users/yaaas/Desktop/AI%20Project/main.py) and [agent_logic.pyx](file:///c:/Users/yaaas/Desktop/AI%20Project/agent_logic.pyx) while keeping default exploration mode unchanged. Extracts merged door/exit `USE` actions `(x, y, angle)` and simplifies trails via `<=16`-unit self-loop shortcutting + `8`-unit RDP (`11,856.6 -> 7,642.1` units, `81` waypoints, `4` doors + exit switch). Achieved initial **`5/5` (`100%`) completions**, **`0/5` deaths**, and **`1,636.8` mean tics** (`-1,007.2` vs `2,644` human reference).
+  - **Phase 2 — Part 6 (`--route` Speed Optimization): Complete** — Profiled baseline tics (`41.5%` rejoin detours, `23.0%` fighting, `9.6%` door waits, `6.1%` turning, `5.4%` stuck recovery; `6.99 u/tic` overall / `8.68 u/tic` running) and eliminated `wp21-24`, `wp34-40`, and `wp57-67` stalls. Added `TURN_LEFT_RIGHT_DELTA` to `AGENT_BUTTONS` (index `9`, 10 channels total) for 1-tic turning, door facing, and combat aiming; added SR40 strafe-running (`forward + strafe + SPEED` at `±38.66°`) on clear straights; switched `--route` combat to selective move-and-shoot (engaging only route-blocking or survival-threatening monsters while projecting movement onto the route vector); replaced raw waypoint-distance rejoin with cross-track segment distance; added safe forward waypoint advancement, temporary 3×3 ledge blocking on stalls, and permanent blacklisting of stuck pickups; tightened `--route` pickup detours to `HP < 35` or `ammo < 6` within nearby A* range. Improved tuning seeds `1000–1004` from **`1,636.8` -> `612.4` mean tics** (`-62.6%`, `5/5` exits, `0/5` deaths, `0` stalls, `11.12 u/tic` overall) and validated on unused seeds `2000–2019` with **`20/20` (`100%`) exits**, **`0/20` deaths**, **`664.2` mean / `653.5` median / `798` worst tics**, and **`87.9` mean HP**. Exploration mode verified intact.
   - **Pending (Phase 3+):** Bounding `build_nav_grid()`/`detect_frontiers()` scans to active explored bounds, direct vertical-profile window-sill detection for zero-trial exploration, and RL integration.
 
 ---
@@ -28,9 +29,9 @@ Entry point: [main.py](file:///c:/Users/yaaas/Desktop/AI%20Project/main.py)
 
 | Mode | CLI Flag | ViZDoom Mode | Default Res | Window / Pacing | Buffers Enabled |
 |---|---|---|---|---|---|
-| **AI Agent (fast/headless)** | *(default)* | `vzd.Mode.PLAYER` | `160x120` | Headless (`--visible` optional), unthrottled; `--save-map PATH`, `--route CSV` optional | `RGB24` screen, `depth_buffer` (`uint8`), `labels_buffer` (`uint8`) |
+| **AI Agent (fast/headless)** | *(default)* | `vzd.Mode.PLAYER` | `160x120` | Headless (`--visible` optional), unthrottled; `--seed`, `--save-map PATH`, `--route CSV` optional | `RGB24` screen, `depth_buffer` (`uint8`), `labels_buffer` (`uint8`) |
 | **AI Benchmark (seeded)** | `--benchmark N` | `vzd.Mode.PLAYER` | `160x120` | Headless, `N` seeded episodes (`--seed`, default `1000`), reports completion/tics/deaths/HP/explored/latency/failures | `RGB24` screen, `depth_buffer` (`uint8`), `labels_buffer` (`uint8`) |
-| **AI Watch (real-time)** | `--watch` | `vzd.Mode.PLAYER` | `800x600` (forced) | Visible + HUD, `frame_skip=1`, `time.sleep(1.0 / 35.0)` (~35 FPS) | `RGB24` screen, `depth_buffer` (`uint8`), `labels_buffer` (`uint8`) |
+| **AI Watch (real-time)** | `--watch` | `vzd.Mode.PLAYER` | `160x120` logic -> `800x600` display | Headless ViZDoom (`160x120`, matches benchmark bit-exact) upscaled to `800x600` `pygame-ce` window at `35` FPS (`frame_skip=1`, supports `--route`, `--seed`) | `RGB24` screen, `depth_buffer` (`uint8`), `labels_buffer` (`uint8`) |
 | **Human Play** | `--manual` | `vzd.Mode.ASYNC_SPECTATOR` | `800x600` | Visible + full HUD, `+use_mouse 1 +freelook 1`; `--log-csv PATH` optional | `RGB24` screen + `GAME_VARIABLES` |
 
 - **Supported 4:3 Resolutions (`RESOLUTIONS`):** `160x120`, `320x240`, `640x480`, `800x600`.
@@ -46,7 +47,7 @@ Entry point: [main.py](file:///c:/Users/yaaas/Desktop/AI%20Project/main.py)
 
 ## 3. Unified Button Mapping
 
-[main.py](file:///c:/Users/yaaas/Desktop/AI%20Project/main.py) defines `AGENT_BUTTONS` (9 channels) used by both `agent_logic.decide_action()` and manual play, with 3 extra channels appended in `create_manual_game()`:
+[main.py](file:///c:/Users/yaaas/Desktop/AI%20Project/main.py) defines `AGENT_BUTTONS` (10 channels) used by both `agent_logic.decide_action()` and manual play, with 2 extra channels appended in `create_manual_game()`:
 
 | Index | Ability (`vzd.Button`) | Scope | Purpose / [_vizdoom.ini](file:///c:/Users/yaaas/Desktop/AI%20Project/_vizdoom.ini) Binding |
 |---|---|---|---|
@@ -59,7 +60,7 @@ Entry point: [main.py](file:///c:/Users/yaaas/Desktop/AI%20Project/main.py)
 | `6` | `ATTACK` | Agent + Manual | Fire current weapon (`mouse1`, `ctrl`) |
 | `7` | `USE` | Agent + Manual | Open doors / press switches (`e`, `space`) |
 | `8` | `SPEED` | Agent + Manual | Run / sprint (`shift`, `mouse4`) |
-| `9` | `TURN_LEFT_RIGHT_DELTA` | Manual only | Horizontal mouse look (`use_mouse=true`) |
+| `9` | `TURN_LEFT_RIGHT_DELTA` | Agent + Manual | Continuous horizontal turning/aiming (`+right`, `-left`, deg/tic; `use_mouse=true`) |
 | `10` | `LOOK_UP_DOWN_DELTA` | Manual only | Vertical mouse look (`freelook=true`) |
 | `11` | `JUMP` | Manual only | Jump (`pad_y=+jump`) |
 
@@ -133,11 +134,13 @@ Empirically verified against ViZDoom `1.3.3`:
   - **Before (exploration only, timeout `3500`):** `0/5` completions, **`5/5` deaths** (all killed by `Zombieman` hitscan with `50–65` unused ammo, `0–1` kills), mean `2556.6` tics, mean `4859.6` explored cells (`3446.2` free), latency mean **`0.318 ms`** / median `0.249 ms` / p95 `0.588 ms`.
   - **After (combat + pickup memory + `--exit 228.0 -648.2`, timeout `3500`):** `0/5` completions, **`0/5` deaths** (`5/5` survived full timeout at `100–103` HP with `3–4` kills/episode and `33–51` ammo left), mean `3501.0` tics, mean **`6300.4`** explored cells (`4336.2` free), latency mean **`0.630 ms`** / median `0.518 ms` / p95 `1.059 ms`.
   - **After (timeout `5000`, `--exit 228.0 -648.2`):** `0/5` completions, **`0/5` deaths**, mean `5001.0` tics, mean **`6513.6`** explored cells (`4466.4` free, min `6407`, max `6712`), latency mean **`0.631 ms`** / median `0.504 ms` / p95 `1.087 ms`.
-- **`--route run1.csv` Benchmark (`seeds 1000..1004`, `160x120`, `skill=2`, timeout `5000`):**
+- **`--route run1.csv` Benchmark (`160x120`, `skill=2`, timeout `5000`):**
   - **Extracted route:** `81` waypoints (`4` merged doors + exit switch), path simplified `11,856.6 -> 7,642.1` units (`loop_tol=16`, `rdp_eps=8`).
     - Doors: `wp[20] (687.8, -155.4) @ 7.4°`, `wp[41] (1807.8, -156.5) @ 11.2°`, `wp[54] (1969.1, -506.0) @ 277.4°`, `wp[66] (674.8, -1020.0) @ 185.4°`; Exit: `wp[80] (228.0, -648.2) @ 99.1°`.
-  - **Results:** **`5/5` (`100.0%`) completions**, **`0/5` deaths**, tics **`1341, 1344, 1734, 2210, 1555`** (mean **`1636.8`**, median **`1555.0`** vs `2644` human reference = **`-1007.2` tics**), final HP mean **`92.6`** (`min=83.0, max=100.0`), explored mean **`9013.8`** cells (`6499.2` free), step latency mean **`0.436 ms`** / median **`0.402 ms`** / p95 **`0.607 ms`**.
-  - **Recoverable failure/stall points (`30` total across 5 episodes, all recovered via backup + A* replan):** mostly post-door combat/corner stalls around `wp[21]–wp[24]` (just past Door 1 in the central hall), `wp[34]–wp[40]` (central hall pillars), `wp[57]–wp[58]` / `wp[63]` / `wp[67]` (south corridor corners), and 2 single-pass `exit_switch_retry` nudges at `wp[80]`.
+  - **Part 5 Baseline (`seeds 1000..1004`):** **`5/5` (`100.0%`) completions**, **`0/5` deaths**, tics **`1341, 1344, 1734, 2210, 1555`** (mean **`1636.8`**, median **`1555.0`**, worst **`2210`** vs `2644` human reference = **`-1007.2` tics**), final HP mean **`92.6`** (`min=83.0, max=100.0`), `6.99 u/tic` overall (`8.68 u/tic` running), `30` recoverable stalls (`wp21-24`, `wp34-40`, `wp57-67`, `wp80`), step latency mean **`0.436 ms`** / median **`0.402 ms`** / p95 **`0.607 ms`**.
+  - **Part 6 Optimized — Tuning Set (`seeds 1000..1004`):** **`5/5` (`100.0%`) completions**, **`0/5` deaths**, tics **`655, 613, 606, 590, 598`** (mean **`612.4`**, median **`606.0`**, worst **`655`** vs `2644` human reference = **`-2031.6` tics**, **`-1024.4` tics / `-62.6%`** vs Part 5 baseline), final HP mean **`88.0`** (`min=70.0, max=100.0`), `11.12 u/tic` overall (`11.51 u/tic` running), **`0` failure/stall points**, step latency mean **`0.531 ms`** / median **`0.509 ms`** / p95 **`0.690 ms`**.
+  - **Part 6 Optimized — Unused Validation Set (`seeds 2000..2019`):** **`20/20` (`100.0%`) completions**, **`0/20` deaths**, **`0/20` timeouts**, tics mean **`664.2`**, median **`653.5`**, best **`591`**, worst **`798`** (`-1979.8` tics vs `2644` human reference), final HP mean **`87.9`** (`min=68.0, max=102.0`), explored mean **`8165.9`** cells (`5990.4` free), `16` recoverable stalls across 20 episodes (all recovered), step latency mean **`0.535 ms`** / median **`0.507 ms`** / p95 **`0.713 ms`**.
+  - **`--watch` Parity Check (`--route run1.csv --seed 1000 --episode-timeout 5000`):** Without `--watch` vs with `--watch` (`160x120` ViZDoom logic upscaled to `800x600` `pygame-ce` window at `35` FPS) produced bit-exact identical results: **`655` vs `655` tics**, `outcome=exit`, `hp=95.0`, `free=6181`, `raw_occ=1091`, `inflated=1151`.
 
 ---
 
@@ -160,8 +163,8 @@ Empirically verified against ViZDoom `1.3.3`:
 # Run seeded benchmark (N episodes) in default exploration mode with optional --exit goal
 .\vizdoom_env\Scripts\python.exe main.py --benchmark 5 --episode-timeout 3500 --exit 228.0 -648.2 --save-map debug_occupancy_map.png
 
-# Watch AI agent play in real time (800x600 visible, ~35 FPS)
-.\vizdoom_env\Scripts\python.exe main.py --watch
+# Watch AI agent play in real time (160x120 benchmark logic upscaled to 800x600, ~35 FPS)
+.\vizdoom_env\Scripts\python.exe main.py --route run1.csv --seed 1000 --watch
 
 # Run manual human-play mode with optional CSV telemetry logging
 .\vizdoom_env\Scripts\python.exe main.py --manual --log-csv run1.csv
