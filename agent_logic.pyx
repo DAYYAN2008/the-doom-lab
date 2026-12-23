@@ -68,9 +68,24 @@ LIVING_MONSTER_NAMES = frozenset({
     "PainElemental", "Revenant", "Fatso", "Archvile", "SpiderMastermind",
     "Cyberdemon", "WolfensteinSS",
 })
+HITSCAN_MONSTER_NAMES = frozenset({
+    "Zombieman", "ShotgunGuy", "ChaingunGuy", "WolfensteinSS",
+})
+HIGH_THREAT_HITSCAN_NAMES = frozenset({
+    "ShotgunGuy", "ChaingunGuy",
+})
 HEALTH_PICKUP_NAMES = frozenset({
     "Medikit", "Stimpack", "HealthBonus", "Soulsphere", "Megasphere",
     "GreenArmor", "BlueArmor", "ArmorBonus",
+})
+MAJOR_HEALTH_PICKUP_NAMES = frozenset({
+    "Medikit", "Stimpack", "Soulsphere", "Megasphere",
+})
+ARMOR_PICKUP_NAMES = frozenset({
+    "GreenArmor", "BlueArmor", "Megasphere",
+})
+WEAPON_PICKUP_NAMES = frozenset({
+    "Shotgun", "SuperShotgun", "Chaingun", "PlasmaRifle", "RocketLauncher", "BFG9000",
 })
 AMMO_PICKUP_NAMES = frozenset({
     "Clip", "ClipBox", "Shell", "ShellBox", "RocketAmmo", "RocketBox",
@@ -84,6 +99,7 @@ DEF GV_POSITION_X = 2
 DEF GV_POSITION_Y = 3
 DEF GV_ANGLE = 4
 DEF GV_KILLCOUNT = 5
+DEF GV_DAMAGE_TAKEN = 6
 
 DEPTH_SCALE = DEPTH_SCALE_DEFAULT
 DEPTH_OFFSET = DEPTH_OFFSET_DEFAULT
@@ -179,11 +195,21 @@ cdef set _dead_object_ids = set()
 cdef set _blacklisted_pickup_ids = set()
 cdef dict _seen_health_pickups = {}   # object_id -> (wx, wy, name)
 cdef dict _seen_ammo_pickups = {}     # object_id -> (wx, wy, name)
+cdef dict _seen_armor_pickups = {}    # object_id -> (wx, wy, name)
+cdef dict _seen_weapon_pickups = {}   # object_id -> (wx, wy, name)
+cdef bint _collected_armor = False
+cdef bint _collected_weapon = False
+cdef int _pickup_target_kind = 0      # 0=health, 1=ammo, 2=armor, 3=weapon
+cdef int _pickup_start_step = 0
 cdef list _latest_labels = []
 cdef int _last_killcount = 0
 cdef int _combat_target_id = -1
 cdef int _combat_strafe_dir = 1
 cdef int _combat_strafe_timer = 0
+cdef double _prev_damage_taken = 0.0
+cdef double _prev_health = 100.0
+cdef int _damage_scan_tics = 0
+cdef int _damage_scan_cooldown = 0
 cdef bint _goal_is_pickup = False
 cdef bint _goal_is_exit = False
 cdef int _pickup_target_id = -1
@@ -209,6 +235,10 @@ cdef int _route_door_depth_before = 0
 cdef int _route_wp_stuck_count = 0
 cdef int _route_last_stuck_wp = -1
 cdef list _route_failures = []       # list of dicts: {step, wp_idx, x, y, action_type, reason}
+
+# Smooth viewing mode state (configured via set_smooth_mode)
+cdef bint _smooth_mode = False
+cdef double _smooth_max_turn_deg = 12.0
 
 
 cpdef cnp.ndarray[cnp.uint8_t, ndim=1] build_dynamic_label_mask(object labels):
@@ -435,7 +465,9 @@ cpdef void reset_occupancy_map(double start_x, double start_y):
     global _pos_hist_count, _pos_hist_head, _recovery_mode, _recovery_timer
     global _recovery_turn_dir, _stuck_cooldown, _use_tried_for_stuck
     global _dead_object_ids, _blacklisted_pickup_ids, _seen_health_pickups, _seen_ammo_pickups, _latest_labels
+    global _seen_armor_pickups, _seen_weapon_pickups, _collected_armor, _collected_weapon, _pickup_target_kind, _pickup_start_step
     global _last_killcount, _combat_target_id, _combat_strafe_dir, _combat_strafe_timer
+    global _prev_damage_taken, _prev_health, _damage_scan_tics, _damage_scan_cooldown
     global _goal_is_pickup, _goal_is_exit, _pickup_target_id, _exit_check_step
     global _route_idx, _route_last_door_done, _route_need_rejoin, _route_rejoin_target_idx
     global _route_rejoin_path, _route_rejoin_plan_step, _route_door_state, _route_door_timer
@@ -484,11 +516,21 @@ cpdef void reset_occupancy_map(double start_x, double start_y):
     _blacklisted_pickup_ids = set()
     _seen_health_pickups = {}
     _seen_ammo_pickups = {}
+    _seen_armor_pickups = {}
+    _seen_weapon_pickups = {}
+    _collected_armor = False
+    _collected_weapon = False
+    _pickup_target_kind = 0
+    _pickup_start_step = 0
     _latest_labels = []
     _last_killcount = 0
     _combat_target_id = -1
     _combat_strafe_dir = 1
     _combat_strafe_timer = 0
+    _prev_damage_taken = 0.0
+    _prev_health = 100.0
+    _damage_scan_tics = 0
+    _damage_scan_cooldown = 0
     _pickup_target_id = -1
     _exit_check_step = -100
     _route_idx = 0
@@ -521,6 +563,22 @@ cpdef void clear_route():
     global _route_mode, _route_waypoints
     _route_mode = False
     _route_waypoints = []
+
+
+cpdef void set_smooth_mode(bint enabled, double max_turn_deg=12.0):
+    """Enable/disable --smooth mode: cap per-tic turn rate and disable SR40 strafe-running."""
+    global _smooth_mode, _smooth_max_turn_deg
+    _smooth_mode = enabled
+    if max_turn_deg > 0.0:
+        _smooth_max_turn_deg = max_turn_deg
+
+
+cpdef dict get_smooth_mode():
+    """Return current smooth mode settings."""
+    return {
+        "enabled": bool(_smooth_mode),
+        "max_turn_deg": _smooth_max_turn_deg,
+    }
 
 
 cpdef dict get_route_debug_state():
@@ -676,8 +734,12 @@ cpdef dict update_occupancy_map(
         if oid not in _blacklisted_pickup_ids:
             if lname in HEALTH_PICKUP_NAMES:
                 _seen_health_pickups[oid] = (ox, oy, lname)
-            elif lname in AMMO_PICKUP_NAMES:
+            if lname in AMMO_PICKUP_NAMES:
                 _seen_ammo_pickups[oid] = (ox, oy, lname)
+            if lname in ARMOR_PICKUP_NAMES:
+                _seen_armor_pickups[oid] = (ox, oy, lname)
+            if lname in WEAPON_PICKUP_NAMES:
+                _seen_weapon_pickups[oid] = (ox, oy, lname)
 
     cdef cnp.ndarray[cnp.uint8_t, ndim=1] dyn_mask = build_dynamic_label_mask(labels_meta)
     cdef dict proj = project_depth_to_world(
@@ -1208,6 +1270,42 @@ cdef tuple _find_nearest_passable(int gx, int gy, int max_r):
     return None
 
 
+cdef tuple _select_pickup_from_pool(
+    int gx_p,
+    int gy_p,
+    dict pool,
+    object allowed_names=None,
+    int max_path_len=16,
+):
+    """Find the closest reachable seen pickup from pool within max_path_len A* steps."""
+    if not pool:
+        return None
+    cdef list cands = []
+    cdef int oid, pgx, pgy
+    cdef double ox, oy, best_cost = 1e18, cand_cost
+    cdef tuple near, best_res = None
+    cdef list path
+    for oid, val in pool.items():
+        if allowed_names is not None and val[2] not in allowed_names:
+            continue
+        ox, oy = val[0], val[1]
+        pgx = _world_to_grid_coord(ox, _map_origin_x)
+        pgy = _world_to_grid_coord(oy, _map_origin_y)
+        near = _find_nearest_passable(pgx, pgy, 2)
+        if near is None:
+            continue
+        cands.append((_octile_h(gx_p, gy_p, near[0], near[1]), near[0], near[1], oid))
+    if not cands:
+        return None
+    cands.sort()
+    for _, pgx, pgy, oid in cands[:8]:
+        path, cand_cost = astar_path(gx_p, gy_p, pgx, pgy)
+        if cand_cost >= 0.0 and len(path) <= max_path_len and cand_cost < best_cost:
+            best_cost = cand_cost
+            best_res = (pgx, pgy, oid, path)
+    return best_res
+
+
 cdef tuple _select_pickup_goal(int gx_p, int gy_p, bint want_health):
     """Find the closest reachable seen pickup of the requested type.
 
@@ -1306,11 +1404,14 @@ cdef int _route_next_required_idx(int start_idx):
 
 cdef inline double _clamp_turn_delta(double err_deg, double max_deg) noexcept nogil:
     """Convert desired CCW angle error (deg) into ViZDoom TURN_LEFT_RIGHT_DELTA (+right, -left)."""
+    cdef double limit = max_deg
+    if _smooth_mode and limit > _smooth_max_turn_deg:
+        limit = _smooth_max_turn_deg
     cdef double td = -err_deg
-    if td > max_deg:
-        td = max_deg
-    elif td < -max_deg:
-        td = -max_deg
+    if td > limit:
+        td = limit
+    elif td < -limit:
+        td = -limit
     return td
 
 
@@ -1331,7 +1432,7 @@ cdef list _route_steer_to_point(
     cdef int fwd, strafe_l = 0, strafe_r = 0
     cdef int spd = 1 if run_speed else 0
 
-    if allow_strafe_run and run_speed:
+    if allow_strafe_run and run_speed and not _smooth_mode:
         # SR40: forward + MOVE_LEFT moves at angle + 38.66 deg -> face desired_deg - 38.66
         #       forward + MOVE_RIGHT moves at angle - 38.66 deg -> face desired_deg + 38.66
         err_l = _wrap_angle_deg((desired_deg - 38.66) - angle_deg)
@@ -1353,7 +1454,7 @@ cdef list _route_steer_to_point(
 
     err_deg = _wrap_angle_deg(desired_deg - angle_deg)
     turn_delta = _clamp_turn_delta(err_deg, 60.0)
-    fwd = 1 if fabs(err_deg) <= 85.0 else 0
+    fwd = 1 if fabs(err_deg) <= (60.0 if _smooth_mode else 85.0) else 0
     return [fwd, 0, 0, 0, 0, 0, 0, 0, spd, turn_delta]
 
 
@@ -1361,7 +1462,7 @@ cdef list _follow_grid_path(list path, double px, double py, double angle_deg, d
     """Follow an A* grid path smoothly with SPEED held and lookahead."""
     cdef int n_pts = len(path)
     if n_pts == 0:
-        return [0, 0, 0, 0, 0, 0, 0, 0, 0, -15.0]
+        return [0, 0, 0, 0, 0, 0, 0, 0, 0, _clamp_turn_delta(15.0, 15.0)]
     cdef int best_i = 0, p_idx, p_gx, p_gy
     cdef double min_d2 = 1e18, wx_i, wy_i, d2
     for p_idx in range(n_pts):
@@ -1469,7 +1570,8 @@ cdef list _route_step(
     global _pos_hist_count, _pos_hist_head, _recovery_mode, _recovery_timer
     global _recovery_turn_dir, _stuck_cooldown
     global _has_goal, _goal_is_pickup, _goal_gx, _goal_gy, _pickup_target_id
-    global _pickup_target_is_health, _current_path, _last_plan_step
+    global _pickup_target_is_health, _pickup_target_kind, _pickup_start_step, _collected_armor, _collected_weapon
+    global _current_path, _last_plan_step
 
     cdef int n_wps = len(_route_waypoints)
     if n_wps == 0:
@@ -1605,7 +1707,7 @@ cdef list _route_step(
         err_deg = _wrap_angle_deg(wp_ang - angle_deg)
         if _route_door_timer <= 0:
             _route_door_state = RDOOR_FACE
-            _route_door_timer = 10
+            _route_door_timer = 22 if _smooth_mode else 10
         return [1, 0, 0, 0, 0, 0, 0, 0, 0, _clamp_turn_delta(err_deg, 45.0)]
 
     elif _route_door_state == RDOOR_EXIT_FACE:
@@ -1635,7 +1737,7 @@ cdef list _route_step(
             _route_door_retries += 1
             if _route_door_retries <= 4:
                 _route_door_state = RDOOR_EXIT_FACE
-                _route_door_timer = 8
+                _route_door_timer = 22 if _smooth_mode else 8
                 return [1, 0, 0, 0, 0, 0, 0, 0, 0, 0.0]
             else:
                 _route_failures.append({
@@ -1658,10 +1760,10 @@ cdef list _route_step(
     if _stuck_cooldown <= 0 and _pos_hist_count >= POS_HIST_LEN and disp < 32.0:
         if _goal_is_pickup:
             _blacklisted_pickup_ids.add(_pickup_target_id)
-            if _pickup_target_is_health:
-                _seen_health_pickups.pop(_pickup_target_id, None)
-            else:
-                _seen_ammo_pickups.pop(_pickup_target_id, None)
+            _seen_health_pickups.pop(_pickup_target_id, None)
+            _seen_ammo_pickups.pop(_pickup_target_id, None)
+            _seen_armor_pickups.pop(_pickup_target_id, None)
+            _seen_weapon_pickups.pop(_pickup_target_id, None)
             _goal_is_pickup = False
             _has_goal = False
             _current_path = []
@@ -1671,13 +1773,13 @@ cdef list _route_step(
             d_to_wp = sqrt((wp_x - px) * (wp_x - px) + (wp_y - py) * (wp_y - py))
             if wp_type == ROUTE_WP_DOOR and d_to_wp <= 64.0:
                 _route_door_state = RDOOR_FACE
-                _route_door_timer = 10
+                _route_door_timer = 22 if _smooth_mode else 10
                 _route_door_retries = 0
                 _pos_hist_count = 0
                 return [0, 0, 0, 0, 0, 0, 0, 0, 0, _clamp_turn_delta(_wrap_angle_deg(wp_ang - angle_deg), 90.0)]
             elif wp_type == ROUTE_WP_EXIT and d_to_wp <= 64.0:
                 _route_door_state = RDOOR_EXIT_FACE
-                _route_door_timer = 10
+                _route_door_timer = 22 if _smooth_mode else 10
                 _route_door_retries = 0
                 _pos_hist_count = 0
                 return [0, 0, 0, 0, 0, 0, 0, 0, 0, _clamp_turn_delta(_wrap_angle_deg(wp_ang - angle_deg), 90.0)]
@@ -1724,35 +1826,67 @@ cdef list _route_step(
         _route_rejoin_path = []
         return [0, 1, 0, 0, 0, 0, 0, 0, 1, -8.0 if _recovery_turn_dir > 0 else 8.0]
 
-    # 4. Low health / ammo pickup detour (skip pickups in --route mode unless survival/ammo truly requires them)
-    cdef bint need_health = (health < 35.0)
+    # 4. Opportunistic armor/weapon and survival health/ammo pickup detours in --route mode
+    cdef bint need_armor = (not _collected_armor) and (len(_seen_armor_pickups) > 0)
+    cdef bint need_weapon = (not _collected_weapon) and (len(_seen_weapon_pickups) > 0)
+    cdef bint need_health = (health < 85.0)
     cdef bint need_ammo = (ammo < 6.0)
     cdef tuple pick_res = None
     cdef double goal_wx, goal_wy, dist_to_goal
-    if (need_health or need_ammo) and not _goal_is_pickup and (step - _last_plan_step >= 8):
-        if need_health:
-            pick_res = _select_pickup_goal(gx_p, gy_p, True)
-            if pick_res is not None and len(pick_res[3]) <= 16:
+    if (need_armor or need_weapon or need_health or need_ammo) and not _goal_is_pickup and (step - _last_plan_step >= 3):
+        if need_armor:
+            pick_res = _select_pickup_from_pool(gx_p, gy_p, _seen_armor_pickups, None, 14)
+            if pick_res is not None:
                 _has_goal = True
                 _goal_is_pickup = True
                 _goal_gx = pick_res[0]
                 _goal_gy = pick_res[1]
                 _pickup_target_id = pick_res[2]
                 _pickup_target_is_health = True
+                _pickup_target_kind = 2
+                _pickup_start_step = step
                 _current_path = pick_res[3]
                 _last_plan_step = step
                 _route_need_rejoin = True
-            else:
-                pick_res = None
-        if pick_res is None and need_ammo:
-            pick_res = _select_pickup_goal(gx_p, gy_p, False)
-            if pick_res is not None and len(pick_res[3]) <= 14:
+        if pick_res is None and need_weapon:
+            pick_res = _select_pickup_from_pool(gx_p, gy_p, _seen_weapon_pickups, None, 16)
+            if pick_res is not None:
                 _has_goal = True
                 _goal_is_pickup = True
                 _goal_gx = pick_res[0]
                 _goal_gy = pick_res[1]
                 _pickup_target_id = pick_res[2]
                 _pickup_target_is_health = False
+                _pickup_target_kind = 3
+                _pickup_start_step = step
+                _current_path = pick_res[3]
+                _last_plan_step = step
+                _route_need_rejoin = True
+        if pick_res is None and need_health:
+            pick_res = _select_pickup_from_pool(gx_p, gy_p, _seen_health_pickups, MAJOR_HEALTH_PICKUP_NAMES, 14)
+            if pick_res is not None:
+                _has_goal = True
+                _goal_is_pickup = True
+                _goal_gx = pick_res[0]
+                _goal_gy = pick_res[1]
+                _pickup_target_id = pick_res[2]
+                _pickup_target_is_health = True
+                _pickup_target_kind = 0
+                _pickup_start_step = step
+                _current_path = pick_res[3]
+                _last_plan_step = step
+                _route_need_rejoin = True
+        if pick_res is None and need_ammo:
+            pick_res = _select_pickup_from_pool(gx_p, gy_p, _seen_ammo_pickups, None, 10)
+            if pick_res is not None:
+                _has_goal = True
+                _goal_is_pickup = True
+                _goal_gx = pick_res[0]
+                _goal_gy = pick_res[1]
+                _pickup_target_id = pick_res[2]
+                _pickup_target_is_health = False
+                _pickup_target_kind = 1
+                _pickup_start_step = step
                 _current_path = pick_res[3]
                 _last_plan_step = step
                 _route_need_rejoin = True
@@ -1763,14 +1897,23 @@ cdef list _route_step(
         dist_to_goal = sqrt((goal_wx - px) * (goal_wx - px) + (goal_wy - py) * (goal_wy - py))
         if (
             dist_to_goal <= 28.0
-            or (_pickup_target_is_health and (_pickup_target_id not in _seen_health_pickups or health >= 75.0))
-            or ((not _pickup_target_is_health) and (_pickup_target_id not in _seen_ammo_pickups or ammo >= 35.0))
+            or (step - _pickup_start_step >= 35)
+            or (_pickup_target_kind == 0 and (_pickup_target_id not in _seen_health_pickups or health >= 90.0))
+            or (_pickup_target_kind == 1 and (_pickup_target_id not in _seen_ammo_pickups or ammo >= 35.0))
+            or (_pickup_target_kind == 2 and (_pickup_target_id not in _seen_armor_pickups or _collected_armor))
+            or (_pickup_target_kind == 3 and (_pickup_target_id not in _seen_weapon_pickups or _collected_weapon))
         ):
             if dist_to_goal <= 28.0:
-                if _pickup_target_is_health:
-                    _seen_health_pickups.pop(_pickup_target_id, None)
-                else:
-                    _seen_ammo_pickups.pop(_pickup_target_id, None)
+                if _pickup_target_kind == 2:
+                    _collected_armor = True
+                elif _pickup_target_kind == 3:
+                    _collected_weapon = True
+            elif step - _pickup_start_step >= 35:
+                _blacklisted_pickup_ids.add(_pickup_target_id)
+            _seen_health_pickups.pop(_pickup_target_id, None)
+            _seen_ammo_pickups.pop(_pickup_target_id, None)
+            _seen_armor_pickups.pop(_pickup_target_id, None)
+            _seen_weapon_pickups.pop(_pickup_target_id, None)
             _goal_is_pickup = False
             _has_goal = False
             _current_path = []
@@ -1877,13 +2020,13 @@ cdef list _route_step(
     # 7. Trigger door or exit switch interaction when within approach range
     if wp_type == ROUTE_WP_DOOR and d_to_wp <= 36.0:
         _route_door_state = RDOOR_FACE
-        _route_door_timer = 10
+        _route_door_timer = 22 if _smooth_mode else 10
         _route_door_retries = 0
         _pos_hist_count = 0
         return [0, 0, 0, 0, 0, 0, 0, 0, 0, _clamp_turn_delta(_wrap_angle_deg(wp_ang - angle_deg), 90.0)]
     elif wp_type == ROUTE_WP_EXIT and d_to_wp <= 40.0:
         _route_door_state = RDOOR_EXIT_FACE
-        _route_door_timer = 10
+        _route_door_timer = 22 if _smooth_mode else 10
         _route_door_retries = 0
         _pos_hist_count = 0
         return [0, 0, 0, 0, 0, 0, 0, 0, 0, _clamp_turn_delta(_wrap_angle_deg(wp_ang - angle_deg), 90.0)]
@@ -1934,7 +2077,9 @@ cpdef list decide_action(
     global _pos_hist_count, _pos_hist_head, _recovery_mode, _recovery_timer
     global _recovery_turn_dir, _stuck_cooldown, _use_tried_for_stuck
     global _last_killcount, _combat_target_id, _combat_strafe_dir, _combat_strafe_timer
-    global _pickup_target_id, _pickup_target_is_health, _exit_check_step, _current_step_num
+    global _prev_damage_taken, _prev_health, _damage_scan_tics, _damage_scan_cooldown
+    global _pickup_target_id, _pickup_target_is_health, _collected_armor, _collected_weapon
+    global _exit_check_step, _current_step_num
     global _route_idx, _route_need_rejoin, _route_door_state
 
     if screen_buf is None or depth_buf is None or labels_buf is None or game_vars is None:
@@ -1952,6 +2097,16 @@ cpdef list decide_action(
     cdef double py = game_vars[GV_POSITION_Y]
     cdef double angle_deg = game_vars[GV_ANGLE]
     cdef int kills = <int>game_vars[GV_KILLCOUNT] if game_vars.shape[0] > GV_KILLCOUNT else 0
+    cdef double cur_dmg = game_vars[GV_DAMAGE_TAKEN] if game_vars.shape[0] > GV_DAMAGE_TAKEN else -1.0
+    cdef bint took_damage = False
+    if cur_dmg >= 0.0:
+        if cur_dmg > _prev_damage_taken + 1.0:
+            took_damage = True
+        _prev_damage_taken = cur_dmg
+    else:
+        if health < _prev_health - 1.0:
+            took_damage = True
+    _prev_health = health
     cdef int gx_p = _world_to_grid_coord(px, _map_origin_x)
     cdef int gy_p = _world_to_grid_coord(py, _map_origin_y)
     cdef int screen_w = screen_buf.shape[1]
@@ -1992,6 +2147,22 @@ cpdef list decide_action(
             to_remove.append(oid)
     for oid in to_remove:
         _seen_ammo_pickups.pop(oid, None)
+    to_remove = []
+    for oid, val in _seen_armor_pickups.items():
+        ox, oy = val[0], val[1]
+        if (ox - px) * (ox - px) + (oy - py) * (oy - py) <= 36.0 * 36.0:
+            to_remove.append(oid)
+            _collected_armor = True
+    for oid in to_remove:
+        _seen_armor_pickups.pop(oid, None)
+    to_remove = []
+    for oid, val in _seen_weapon_pickups.items():
+        ox, oy = val[0], val[1]
+        if (ox - px) * (ox - px) + (oy - py) * (oy - py) <= 36.0 * 36.0:
+            to_remove.append(oid)
+            _collected_weapon = True
+    for oid in to_remove:
+        _seen_weapon_pickups.pop(oid, None)
 
     # ------------------------------------------------------------------
     # COMBAT OVERRIDE:
@@ -2002,13 +2173,18 @@ cpdef list decide_action(
     cdef list active_labels = list(labels_meta) if labels_meta is not None else _latest_labels
     cdef object lbl, best_threat = None
     cdef str lname
-    cdef double best_tdist = 1e18, tdist, tx, ty, desired_deg, err_deg
+    cdef double best_tdist = 1e18, best_tscore = 1e18, tdist, tscore, tx, ty, desired_deg, err_deg
     cdef double center_x = 0.5 * screen_w
     cdef bint aligned
+    cdef bint near_barrel = False
+    cdef bint barrel_in_lof = False
+    cdef double bdist
     cdef double route_deg = angle_deg, rel_deg, rel_rad, rc, rs
     cdef int r_n_wps = len(_route_waypoints)
-    cdef double r_wx, r_wy
+    cdef double r_wx, r_wy, r_dist_to_wp = 1e18
+    cdef int r_wp_type = ROUTE_WP_MOVE
     cdef bint in_route_door = (_route_mode and _route_door_state != RDOOR_NONE)
+    cdef bint near_route_door = False
 
     if _route_mode and r_n_wps > 0:
         # Advance passed waypoints even while checking threats so route_deg stays current
@@ -2017,10 +2193,22 @@ cpdef list decide_action(
             _route_idx = r_n_wps - 1
         r_wx = _route_waypoints[_route_idx][0]
         r_wy = _route_waypoints[_route_idx][1]
+        r_wp_type = _route_waypoints[_route_idx][2]
+        r_dist_to_wp = sqrt((r_wx - px) * (r_wx - px) + (r_wy - py) * (r_wy - py))
+        near_route_door = (r_wp_type != ROUTE_WP_MOVE and r_dist_to_wp <= 56.0)
         route_deg = atan2(r_wy - py, r_wx - px) * (180.0 / M_PI)
 
     for lbl in active_labels:
         lname = lbl.object_name
+        if lname == "ExplosiveBarrel":
+            tx = <double>lbl.object_position_x
+            ty = <double>lbl.object_position_y
+            bdist = sqrt((tx - px) * (tx - px) + (ty - py) * (ty - py))
+            if bdist <= 170.0:
+                near_barrel = True
+                if (lbl.x - 8) <= center_x <= (lbl.x + lbl.width + 8):
+                    barrel_in_lof = True
+            continue
         if lname not in LIVING_MONSTER_NAMES:
             continue
         oid = <int>lbl.object_id
@@ -2035,18 +2223,35 @@ cpdef list decide_action(
         ty = <double>lbl.object_position_y
         tdist = sqrt((tx - px) * (tx - px) + (ty - py) * (ty - py))
         if _route_mode:
-            # Don't interrupt active door/exit opening unless monster is point-blank or HP is critical
-            if in_route_door and tdist > 140.0 and health >= 45.0:
+            # Never interrupt active door/exit opening/waiting or door approach unless monster is point-blank
+            if (in_route_door or near_route_door) and tdist > 96.0:
+                continue
+            # Don't interrupt an active armor/weapon pickup detour unless monster is close
+            if _goal_is_pickup and _pickup_target_kind in (2, 3) and tdist > 120.0:
+                continue
+            # Ignore tiny occluded slivers behind pillars/corners in route mode
+            if lbl.width < 4:
                 continue
             desired_deg = atan2(ty - py, tx - px) * (180.0 / M_PI)
-            # Engage only if blocking route (close or directly ahead of route) or survival threatened
-            if not (
-                tdist <= 170.0
-                or (tdist <= 340.0 and fabs(_wrap_angle_deg(desired_deg - route_deg)) <= 35.0)
-                or (health < 55.0 and tdist <= 500.0)
-            ):
-                continue
-            if tdist < best_tdist:
+            # Prioritize hitscan threats (ShotgunGuy/ChaingunGuy first, then Zombieman) so they
+            # cannot shred us across open rooms, plus any monster directly blocking our route.
+            if lname in HIGH_THREAT_HITSCAN_NAMES:
+                if tdist > 480.0:
+                    continue
+                tscore = tdist * 0.50
+            elif lname in HITSCAN_MONSTER_NAMES:
+                if tdist > 360.0:
+                    continue
+                tscore = tdist * 0.78
+            else:
+                if not (
+                    tdist <= 140.0
+                    or (tdist <= 260.0 and fabs(_wrap_angle_deg(desired_deg - route_deg)) <= 30.0)
+                ):
+                    continue
+                tscore = tdist
+            if tscore < best_tscore:
+                best_tscore = tscore
                 best_tdist = tdist
                 best_threat = lbl
         else:
@@ -2055,41 +2260,52 @@ cpdef list decide_action(
                 best_threat = lbl
 
     if best_threat is not None and ammo > 0.0:
+        _damage_scan_tics = 0
         _combat_target_id = <int>best_threat.object_id
         tx = <double>best_threat.object_position_x
         ty = <double>best_threat.object_position_y
         desired_deg = atan2(ty - py, tx - px) * (180.0 / M_PI)
         err_deg = _wrap_angle_deg(desired_deg - angle_deg)
 
-        # Precise, fast aiming with TURN_LEFT_RIGHT_DELTA
+        # Precise, fast aiming with TURN_LEFT_RIGHT_DELTA: wait 1 tic to snap dead-center
+        # instead of wasting a 37-tic Shotgun blast or Pistol shot off-axis.
         aligned = (
-            fabs(err_deg) <= 6.0
-            or (best_threat.x <= center_x <= (best_threat.x + best_threat.width))
+            (best_threat.x <= center_x <= (best_threat.x + best_threat.width))
+            or (fabs(err_deg) <= (3.5 if best_tdist <= 160.0 else 2.0))
         )
-        if aligned and ammo > 0.0:
+        if aligned and ammo > 0.0 and not barrel_in_lof:
             attack = 1
 
         if _route_mode:
-            # Keep moving along the route while aiming & shooting at the threat!
+            _combat_strafe_timer += 1
+            if _combat_strafe_timer >= 12:
+                _combat_strafe_timer = 0
+                _combat_strafe_dir = -_combat_strafe_dir
             rel_deg = _wrap_angle_deg(route_deg - angle_deg)
             rel_rad = rel_deg * (M_PI / 180.0)
             rc = cos(rel_rad)
             rs = sin(rel_rad)
-            if best_tdist < 56.0 and fabs(rel_deg) < 40.0:
-                # Monster physically blocking straight ahead: strafe around it while shooting
+            if (not near_barrel) and (best_threat.object_name in HIGH_THREAT_HITSCAN_NAMES):
+                # Against ShotgunGuy/ChaingunGuy (away from barrels), strafe and maintain spacing
+                # so full blasts don't land point-blank.
+                strafe_l = 1 if _combat_strafe_dir > 0 else 0
+                strafe_r = 0 if _combat_strafe_dir > 0 else 1
+                if best_tdist < 160.0:
+                    back = 1
+            elif best_tdist < 72.0 and fabs(rel_deg) < 50.0:
+                # Monster physically blocking straight ahead: weave around it while shooting
                 strafe_l = 1 if _combat_strafe_dir > 0 else 0
                 strafe_r = 0 if _combat_strafe_dir > 0 else 1
                 fwd = 1
             else:
-                if rc > 0.30:
+                if rc > 0.25:
                     fwd = 1
-                elif rc < -0.30:
+                elif rc < -0.25:
                     back = 1
-                if rs > 0.30:
+                if rs > 0.25:
                     strafe_l = 1
-                elif rs < -0.30:
+                elif rs < -0.25:
                     strafe_r = 1
-            _pos_hist_count = 0
             return [fwd, back, 0, 0, strafe_l, strafe_r, attack, 0, 1, _clamp_turn_delta(err_deg, 60.0)]
 
         # Exploration mode combat: strafe and space
@@ -2113,6 +2329,15 @@ cpdef list decide_action(
         return [fwd, back, 0, 0, strafe_l, strafe_r, attack, 0, 1, _clamp_turn_delta(err_deg, 60.0)]
 
     if _route_mode:
+        if _damage_scan_cooldown > 0:
+            _damage_scan_cooldown -= 1
+        # If shot from outside FOV (behind/side) while not opening a door, briefly spin to spot & clear attacker
+        if took_damage and not in_route_door and not near_route_door and ammo > 0.0 and _damage_scan_tics <= 0 and _damage_scan_cooldown <= 0:
+            _damage_scan_tics = 3
+            _damage_scan_cooldown = 18
+        if _damage_scan_tics > 0 and not in_route_door and not near_route_door:
+            _damage_scan_tics -= 1
+            return [0, 0, 0, 0, 1 if _combat_strafe_dir > 0 else 0, 0 if _combat_strafe_dir > 0 else 1, 0, 0, 1, _clamp_turn_delta(60.0, 60.0)]
         return _route_step(depth_buf, px, py, angle_deg, health, ammo, gx_p, gy_p, step)
 
     # Update rolling position history for stuck detection

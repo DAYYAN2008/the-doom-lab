@@ -37,6 +37,26 @@ GAME_VARIABLES = [
    vzd.GameVariable.POSITION_Y,
    vzd.GameVariable.ANGLE,
    vzd.GameVariable.KILLCOUNT,
+   vzd.GameVariable.DAMAGE_TAKEN,
+]
+
+SKILL_NAMES = {
+   1: "I'm Too Young To Die",
+   2: "Hey, Not Too Rough",
+   3: "Hurt Me Plenty",
+   4: "Ultra-Violence",
+   5: "Nightmare!",
+}
+
+RESULTS_CSV_HEADER = [
+   "mode",
+   "skill",
+   "seed",
+   "outcome",
+   "tics",
+   "hp",
+   "kills",
+   "damage_taken",
 ]
 
 RESOLUTIONS = {
@@ -45,6 +65,113 @@ RESOLUTIONS = {
    "640x480": vzd.ScreenResolution.RES_640X480,
    "800x600": vzd.ScreenResolution.RES_800X600,
 }
+
+LOGIC_WIDTH = 160
+LOGIC_HEIGHT = 120
+DOOM_TIC_FPS = 35.0
+
+
+class _ScaledLabel:
+   """Lightweight proxy scaling label bounding boxes from render res to agent logic res."""
+
+   __slots__ = (
+      "value",
+      "x",
+      "y",
+      "width",
+      "height",
+      "object_id",
+      "object_name",
+      "object_position_x",
+      "object_position_y",
+   )
+
+   def __init__(self, lbl, scale_x, scale_y):
+      self.value = lbl.value
+      self.x = int(round(lbl.x * scale_x))
+      self.y = int(round(lbl.y * scale_y))
+      self.width = max(1, int(round(lbl.width * scale_x))) if lbl.width > 0 else 0
+      self.height = max(1, int(round(lbl.height * scale_y))) if lbl.height > 0 else 0
+      self.object_id = lbl.object_id
+      self.object_name = lbl.object_name
+      self.object_position_x = lbl.object_position_x
+      self.object_position_y = lbl.object_position_y
+
+
+def downscale_buffers_for_logic(
+   screen_buf,
+   depth_buf,
+   labels_buf,
+   labels_meta,
+   logic_w=LOGIC_WIDTH,
+   logic_h=LOGIC_HEIGHT,
+):
+   """Downscale rendered buffers and label bboxes to (logic_h, logic_w) for agent logic.
+
+   Uses center-pixel integer striding for exact multiples (e.g. 800x600 -> 160x120 is 5x)
+   so depth edges and integer label IDs are never corrupted by interpolation.
+   """
+   h, w = depth_buf.shape[:2]
+   if h == logic_h and w == logic_w:
+      return (
+         np.ascontiguousarray(screen_buf),
+         np.ascontiguousarray(depth_buf),
+         np.ascontiguousarray(labels_buf),
+         labels_meta,
+      )
+
+   if h % logic_h == 0 and w % logic_w == 0:
+      sy = h // logic_h
+      sx = w // logic_w
+      oy = sy // 2
+      ox = sx // 2
+      screen_ds = np.ascontiguousarray(screen_buf[oy::sy, ox::sx])
+      depth_ds = np.ascontiguousarray(depth_buf[oy::sy, ox::sx])
+      labels_ds = np.ascontiguousarray(labels_buf[oy::sy, ox::sx])
+   else:
+      ys = np.linspace(0, h - 1, logic_h).astype(np.intp)
+      xs = np.linspace(0, w - 1, logic_w).astype(np.intp)
+      grid_idx = np.ix_(ys, xs)
+      screen_ds = np.ascontiguousarray(screen_buf[grid_idx])
+      depth_ds = np.ascontiguousarray(depth_buf[grid_idx])
+      labels_ds = np.ascontiguousarray(labels_buf[grid_idx])
+
+   if labels_meta:
+      scale_x = float(logic_w) / float(w)
+      scale_y = float(logic_h) / float(h)
+      scaled_labels = [_ScaledLabel(lbl, scale_x, scale_y) for lbl in labels_meta]
+   else:
+      scaled_labels = labels_meta
+
+   return screen_ds, depth_ds, labels_ds, scaled_labels
+
+
+class _FramePacer:
+   """Drift-free monotonic frame pacer targeting steady 35 FPS (28.571 ms/frame)."""
+
+   def __init__(self, fps=DOOM_TIC_FPS):
+      self.period = 1.0 / float(fps)
+      self.next_deadline = None
+
+   def reset(self):
+      self.next_deadline = None
+
+   def wait(self):
+      now = time.perf_counter()
+      if self.next_deadline is None:
+         self.next_deadline = now + self.period
+         return
+      rem = self.next_deadline - now
+      if rem > 0.0025:
+         time.sleep(rem - 0.0018)
+      while time.perf_counter() < self.next_deadline:
+         pass
+      now = time.perf_counter()
+      # If stalled (e.g. window drag), resync rather than bursting catch-up frames
+      if now - self.next_deadline > self.period * 2.0:
+         self.next_deadline = now + self.period
+      else:
+         self.next_deadline += self.period
 
 
 def resolve_wad_path(wad_path="freedoom2.wad"):
@@ -445,16 +572,90 @@ def classify_episode_outcome(game, episode_timeout, stopped_by_max_steps=False, 
    return "timeout"
 
 
-def _create_watch_display(display_size=(800, 600)):
-   """Initialize a scaled pygame window for --watch mode while ViZDoom runs at benchmark resolution."""
+def format_skill_label(skill):
+   """Format active Doom skill (1-5) with its standard difficulty name."""
+   return f"{skill} ({SKILL_NAMES.get(int(skill), 'Unknown')})"
+
+
+def collect_episode_metrics(game, outcome, last_tic, last_hp, last_kills, last_damage_taken):
+   """Extract unified episode metrics (tics, hp, kills, damage_taken) for agent and manual runs."""
+   ep_tics = int(game.get_episode_time())
+   if ep_tics <= 0 and last_tic > 0:
+      ep_tics = int(last_tic)
+
+   try:
+      end_hp = float(game.get_game_variable(vzd.GameVariable.HEALTH))
+   except Exception:
+      end_hp = float(last_hp)
+   final_hp = 0.0 if outcome == "death" else max(0.0, end_hp)
+
+   try:
+      kills = int(round(float(game.get_game_variable(vzd.GameVariable.KILLCOUNT))))
+   except Exception:
+      kills = int(last_kills)
+
+   try:
+      damage_taken = float(game.get_game_variable(vzd.GameVariable.DAMAGE_TAKEN))
+   except Exception:
+      damage_taken = float(last_damage_taken)
+   if damage_taken < float(last_damage_taken):
+      damage_taken = float(last_damage_taken)
+
+   return ep_tics, final_hp, kills, damage_taken
+
+
+def append_result_csv(csv_path, mode, skill, seed, outcome, tics, hp, kills, damage_taken):
+   """Append a single episode's unified metrics row to a results CSV file."""
+   if not csv_path:
+      return
+   abs_path = os.path.abspath(csv_path)
+   parent = os.path.dirname(abs_path)
+   if parent:
+      os.makedirs(parent, exist_ok=True)
+   need_header = (not os.path.exists(abs_path)) or (os.path.getsize(abs_path) == 0)
+   with open(abs_path, "a", newline="", encoding="utf-8") as f:
+      writer = csv.writer(f)
+      if need_header:
+         writer.writerow(RESULTS_CSV_HEADER)
+      writer.writerow(
+         [
+            mode,
+            int(skill),
+            "" if seed is None else int(seed),
+            outcome,
+            int(tics),
+            f"{float(hp):.1f}",
+            int(kills),
+            f"{float(damage_taken):.1f}",
+         ]
+      )
+
+
+def _create_watch_display(display_size=(800, 600), title="THE DOOM LAB — Watch"):
+   """Initialize a pygame window for --watch / --replay mode with steady 35 FPS pacing."""
    os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
    import pygame
 
    pygame.init()
    screen = pygame.display.set_mode(display_size)
-   pygame.display.set_caption("THE DOOM LAB — Watch (160x120 -> 800x600)")
-   clock = pygame.time.Clock()
-   return pygame, screen, clock
+   pygame.display.set_caption(title)
+   pacer = _FramePacer(DOOM_TIC_FPS)
+   return pygame, screen, pacer
+
+
+def _resolve_episode_record_path(record_path, ep_idx, total_episodes):
+   """Return episode-specific recording path and ensure parent directory exists."""
+   if not record_path:
+      return ""
+   if total_episodes > 1:
+      root, ext = os.path.splitext(record_path)
+      path = f"{root}_ep{ep_idx + 1}{ext or '.lmp'}"
+   else:
+      path = record_path
+   parent = os.path.dirname(os.path.abspath(path))
+   if parent:
+      os.makedirs(parent, exist_ok=True)
+   return path
 
 
 def run_agent(
@@ -472,9 +673,16 @@ def run_agent(
    exit_goal=None,
    route_path=None,
    seed=None,
+   smooth=False,
+   max_turn_deg=12.0,
+   record_path=None,
+   results_csv=None,
 ):
    if frame_skip < 1:
       raise ValueError("frame_skip must be >= 1")
+
+   print(f"Active skill: {format_skill_label(skill)}")
+   agent_logic.set_smooth_mode(bool(smooth), float(max_turn_deg))
 
    route_meta = None
    if route_path:
@@ -494,16 +702,20 @@ def run_agent(
       else:
          agent_logic.clear_exit_goal()
 
-   watch_display_size = (800, 600)
+   res_w, res_h = (int(x) for x in resolution.split("x"))
+   watch_display_size = (max(800, res_w), max(600, res_h))
    pg = None
    pg_screen = None
-   pg_clock = None
+   pacer = None
    if watch:
-      # Keep ViZDoom at benchmark resolution & headless so buffers/logic match --benchmark identically;
-      # only scale up the rendered frame in a separate 800x600 display window.
+      # Render ViZDoom at native high resolution (e.g. 800x600) for crisp display,
+      # and downscale buffers to 160x120 for agent logic.
       window_visible = False
       frame_skip = 1
-      pg, pg_screen, pg_clock = _create_watch_display(watch_display_size)
+      pg, pg_screen, pacer = _create_watch_display(
+         watch_display_size,
+         title=f"THE DOOM LAB — Watch ({resolution}, 35 FPS, Skill {skill})",
+      )
 
    game = create_agent_game(
       wad_path=wad_path,
@@ -513,19 +725,29 @@ def run_agent(
       window_visible=window_visible,
       episode_timeout=episode_timeout,
    )
+   mode_label = "watch" if watch else ("route" if route_path else "agent")
    try:
       user_closed = False
       for ep in range(episodes):
          ep_seed = (seed + ep) if seed is not None else None
          if ep_seed is not None:
             game.set_seed(ep_seed)
+         ep_record = _resolve_episode_record_path(record_path, ep, episodes)
          seed_str = f", Seed: {ep_seed}" if ep_seed is not None else ""
-         watch_str = f"True (display {watch_display_size[0]}x{watch_display_size[1]})" if watch else "False"
+         watch_str = f"True (render {resolution}, display {watch_display_size[0]}x{watch_display_size[1]}, 35 FPS)" if watch else "False"
+         smooth_str = f"True (max_turn={max_turn_deg:g} deg/tic, no SR40)" if smooth else "False"
+         rec_str = f", Record: {ep_record}" if ep_record else ""
          print(
-            f"Agent episode {ep + 1}/{episodes} — Map: {map_name}, Skill: {skill}{seed_str}, "
-            f"LogicRes: {resolution}, Visible: {window_visible}, FrameSkip: {frame_skip}, Watch: {watch_str}"
+            f"Agent episode {ep + 1}/{episodes} — Map: {map_name}, Skill: {format_skill_label(skill)}{seed_str}, "
+            f"RenderRes: {resolution}, LogicRes: {LOGIC_WIDTH}x{LOGIC_HEIGHT}, "
+            f"FrameSkip: {frame_skip}, Watch: {watch_str}, Smooth: {smooth_str}{rec_str}"
          )
-         game.new_episode()
+         if ep_record:
+            game.new_episode(ep_record)
+         else:
+            game.new_episode()
+         if pacer is not None:
+            pacer.reset()
          step = 0
          total_reward = 0.0
          map_reset = False
@@ -533,6 +755,8 @@ def run_agent(
          last_angle = 0.0
          last_tic = 0
          last_hp = 100.0
+         last_kills = 0
+         last_damage_taken = 0.0
          stopped_by_max_steps = False
 
          while not game.is_episode_finished():
@@ -560,18 +784,28 @@ def run_agent(
             labels_buf = state.labels_buffer
             game_vars = np.asarray(state.game_variables, dtype=np.float64)
             last_hp = float(game_vars[0])
+            if len(game_vars) > 5:
+               last_kills = int(round(float(game_vars[5])))
+            if len(game_vars) > 6:
+               last_damage_taken = float(game_vars[6])
 
             if screen_buf is None or depth_buf is None or labels_buf is None:
                raise RuntimeError("Expected screen, depth, and labels buffers to be populated")
+
+            logic_screen, logic_depth, logic_labels_buf, logic_labels_meta = (
+               downscale_buffers_for_logic(
+                  screen_buf, depth_buf, labels_buf, state.labels
+               )
+            )
 
             if not map_reset:
                agent_logic.reset_occupancy_map(float(game_vars[2]), float(game_vars[3]))
                map_reset = True
 
             agent_logic.update_occupancy_map(
-               np.ascontiguousarray(depth_buf),
-               np.ascontiguousarray(labels_buf),
-               state.labels,
+               logic_depth,
+               logic_labels_buf,
+               logic_labels_meta,
                game_vars,
             )
 
@@ -581,14 +815,14 @@ def run_agent(
 
             if step == 0:
                print(
-                  f"  Initial obs — screen: {screen_buf.shape} {screen_buf.dtype}, "
-                  f"depth: {depth_buf.shape} {depth_buf.dtype}, "
-                  f"labels: {labels_buf.shape} {labels_buf.dtype}, "
+                  f"  Initial obs — render: {screen_buf.shape} {screen_buf.dtype}, "
+                  f"logic_depth: {logic_depth.shape} {logic_depth.dtype}, "
+                  f"logic_labels: {logic_labels_buf.shape} {logic_labels_buf.dtype}, "
                   f"game_vars: {game_vars.tolist()}"
                )
 
             action = agent_logic.decide_action(
-               screen_buf, depth_buf, labels_buf, game_vars, step, state.labels
+               logic_screen, logic_depth, logic_labels_buf, game_vars, step, logic_labels_meta
             )
             if len(action) != len(AGENT_BUTTONS):
                raise ValueError(
@@ -600,15 +834,17 @@ def run_agent(
                frame_surf = pg.image.frombuffer(
                   np.ascontiguousarray(screen_buf), (w, h), "RGB"
                )
-               scaled_surf = pg.transform.scale(frame_surf, watch_display_size)
-               pg_screen.blit(scaled_surf, (0, 0))
+               if (w, h) != watch_display_size:
+                  frame_surf = pg.transform.scale(frame_surf, watch_display_size)
+               pg_screen.blit(frame_surf, (0, 0))
                pg.display.flip()
                if step % 5 == 0:
+                  smooth_tag = " | SMOOTH" if smooth else ""
                   pg.display.set_caption(
-                     f"THE DOOM LAB — Watch ({w}x{h} -> {watch_display_size[0]}x{watch_display_size[1]}) | "
-                     f"Tic {last_tic} | HP {int(last_hp)} | Ammo {int(game_vars[1])}"
+                     f"THE DOOM LAB — Watch ({w}x{h}, 35 FPS, Skill {skill}{smooth_tag}) | "
+                     f"Tic {last_tic} | HP {int(last_hp)} | Ammo {int(game_vars[1])} | Kills {last_kills}"
                   )
-               pg_clock.tick(35)
+               pacer.wait()
 
             total_reward += game.make_action(action, frame_skip)
             step += 1
@@ -617,16 +853,23 @@ def run_agent(
          outcome = classify_episode_outcome(
             game, episode_timeout, stopped_by_max_steps=stopped_by_max_steps, interrupted=user_closed
          )
-         ep_tics = int(game.get_episode_time())
-         if ep_tics <= 0 and last_tic > 0:
-            ep_tics = last_tic
-         final_hp = 0.0 if outcome == "death" else last_hp
+         ep_tics, final_hp, kills, damage_taken = collect_episode_metrics(
+            game, outcome, last_tic, last_hp, last_kills, last_damage_taken
+         )
+         append_result_csv(
+            results_csv, mode_label, skill, ep_seed, outcome, ep_tics, final_hp, kills, damage_taken
+         )
          print(
-            f"Episode {ep + 1} finished after {step} steps ({ep_tics} tics, outcome: {outcome}, hp: {final_hp:.1f}). "
+            f"Episode {ep + 1} finished after {step} steps ({ep_tics} tics, skill: {skill}, outcome: {outcome}, "
+            f"hp: {final_hp:.1f}, kills: {kills}, dmg_taken: {damage_taken:.1f}). "
             f"Total reward: {total_reward:.2f} (engine total: {game.get_total_reward():.2f}) | "
             f"Map coverage — free: {stats['free_cells']}, raw_occ: {stats['raw_occupied_cells']}, "
             f"inflated: {stats['inflated_cells']}, unknown: {stats['unknown_cells']}"
          )
+         if results_csv:
+            print(f"  Logged episode metrics to: {results_csv}")
+         if ep_record:
+            print(f"  Saved ViZDoom episode recording to: {ep_record}")
          if save_map:
             pstate = agent_logic.get_planner_debug_state()
             save_nav_debug_png(
@@ -653,6 +896,97 @@ def run_agent(
          pg.quit()
 
 
+def run_replay(
+   replay_path,
+   wad_path="freedoom2.wad",
+   map_name="map01",
+   skill=2,
+   resolution="800x600",
+   episode_timeout=10500,
+):
+   """Replay a recorded ViZDoom episode (.lmp) at high resolution and steady 35 FPS."""
+   if not os.path.exists(replay_path):
+      raise FileNotFoundError(f"Recording file not found: {replay_path}")
+
+   res_w, res_h = (int(x) for x in resolution.split("x"))
+   display_size = (max(800, res_w), max(600, res_h))
+   pg, pg_screen, pacer = _create_watch_display(
+      display_size,
+      title=f"THE DOOM LAB — Replay ({resolution}, 35 FPS)",
+   )
+
+   game = create_agent_game(
+      wad_path=wad_path,
+      map_name=map_name,
+      skill=skill,
+      resolution=resolution,
+      window_visible=False,
+      episode_timeout=episode_timeout,
+   )
+   try:
+      print(
+         f"Replaying ViZDoom recording: {replay_path} — Map: {map_name}, "
+         f"RenderRes: {resolution}, Display: {display_size[0]}x{display_size[1]}, 35 FPS"
+      )
+      game.replay_episode(replay_path)
+      pacer.reset()
+
+      step = 0
+      last_tic = 0
+      last_hp = 100.0
+      user_closed = False
+
+      while not game.is_episode_finished():
+         for event in pg.event.get():
+            if event.type == pg.QUIT or (
+               event.type == pg.KEYDOWN and event.key == pg.K_ESCAPE
+            ):
+               user_closed = True
+               break
+         if user_closed:
+            break
+
+         state = game.get_state()
+         if state is None:
+            break
+         last_tic = int(state.tic)
+         screen_buf = state.screen_buffer
+         game_vars = np.asarray(state.game_variables, dtype=np.float64)
+         last_hp = float(game_vars[0])
+
+         h, w, _ = screen_buf.shape
+         frame_surf = pg.image.frombuffer(
+            np.ascontiguousarray(screen_buf), (w, h), "RGB"
+         )
+         if (w, h) != display_size:
+            frame_surf = pg.transform.scale(frame_surf, display_size)
+         pg_screen.blit(frame_surf, (0, 0))
+         pg.display.flip()
+         if step % 5 == 0:
+            pg.display.set_caption(
+               f"THE DOOM LAB — Replay ({w}x{h}, 35 FPS) | "
+               f"Tic {last_tic} | HP {int(last_hp)} | Ammo {int(game_vars[1])}"
+            )
+         pacer.wait()
+
+         game.advance_action()
+         step += 1
+
+      outcome = classify_episode_outcome(game, episode_timeout, interrupted=user_closed)
+      ep_tics = int(game.get_episode_time())
+      if ep_tics <= 0 and last_tic > 0:
+         ep_tics = last_tic
+      final_hp = 0.0 if outcome == "death" else last_hp
+      print(
+         f"Replay finished after {step} frames ({ep_tics} tics, outcome: {outcome}, hp: {final_hp:.1f})."
+      )
+   except KeyboardInterrupt:
+      print("\nStopped replay.")
+   finally:
+      game.close()
+      pg.quit()
+
+
 def run_benchmark(
    n_episodes,
    base_seed=1000,
@@ -667,12 +1001,18 @@ def run_benchmark(
    save_map=None,
    exit_goal=None,
    route_path=None,
+   smooth=False,
+   max_turn_deg=12.0,
+   results_csv=None,
 ):
-   """Run N seeded episodes and report completion rate, tics, deaths, HP, explored cells, latency, and failures."""
+   """Run N seeded episodes and report completion rate, tics, deaths, HP, kills, damage, explored cells, latency, and failures."""
    if n_episodes < 1:
       raise ValueError("--benchmark N must be >= 1")
    if frame_skip < 1:
       raise ValueError("frame_skip must be >= 1")
+
+   print(f"Active skill: {format_skill_label(skill)}")
+   agent_logic.set_smooth_mode(bool(smooth), float(max_turn_deg))
 
    route_meta = None
    if route_path:
@@ -710,12 +1050,13 @@ def run_benchmark(
    all_latencies_ms = []
    last_trajectory = []
    last_angle = 0.0
+   mode_label = "benchmark_route" if route_path else "benchmark"
 
    try:
       print(
          f"Benchmark: {n_episodes} seeded episodes (seeds {base_seed}..{base_seed + n_episodes - 1}) "
-         f"— Map: {map_name}, Skill: {skill}, Res: {resolution}, FrameSkip: {frame_skip}, "
-         f"MaxSteps: {max_steps}, Timeout: {episode_timeout}"
+         f"— Map: {map_name}, Skill: {format_skill_label(skill)}, RenderRes: {resolution}, LogicRes: {LOGIC_WIDTH}x{LOGIC_HEIGHT}, "
+         f"FrameSkip: {frame_skip}, Smooth: {smooth}, MaxSteps: {max_steps}, Timeout: {episode_timeout}"
       )
       for ep in range(n_episodes):
          seed = base_seed + ep
@@ -729,6 +1070,8 @@ def run_benchmark(
          trajectory = []
          last_angle = 0.0
          last_hp = 100.0
+         last_kills = 0
+         last_damage_taken = 0.0
          last_tic = 0
 
          while not game.is_episode_finished():
@@ -746,20 +1089,29 @@ def run_benchmark(
             labels_buf = state.labels_buffer
             game_vars = np.asarray(state.game_variables, dtype=np.float64)
             last_hp = float(game_vars[0])
+            if len(game_vars) > 5:
+               last_kills = int(round(float(game_vars[5])))
+            if len(game_vars) > 6:
+               last_damage_taken = float(game_vars[6])
 
             if not map_reset:
                agent_logic.reset_occupancy_map(float(game_vars[2]), float(game_vars[3]))
                map_reset = True
 
             t0 = time.perf_counter()
+            logic_screen, logic_depth, logic_labels_buf, logic_labels_meta = (
+               downscale_buffers_for_logic(
+                  screen_buf, depth_buf, labels_buf, state.labels
+               )
+            )
             agent_logic.update_occupancy_map(
-               np.ascontiguousarray(depth_buf),
-               np.ascontiguousarray(labels_buf),
-               state.labels,
+               logic_depth,
+               logic_labels_buf,
+               logic_labels_meta,
                game_vars,
             )
             action = agent_logic.decide_action(
-               screen_buf, depth_buf, labels_buf, game_vars, step, state.labels
+               logic_screen, logic_depth, logic_labels_buf, game_vars, step, logic_labels_meta
             )
             t1 = time.perf_counter()
             ep_latencies_ms.append((t1 - t0) * 1000.0)
@@ -771,13 +1123,15 @@ def run_benchmark(
             game.make_action(action, frame_skip)
             step += 1
 
-         tics = int(game.get_episode_time())
-         if tics <= 0 and last_tic > 0:
-            tics = last_tic
          outcome = classify_episode_outcome(
             game, episode_timeout, stopped_by_max_steps=stopped_by_max_steps
          )
-         final_hp = 0.0 if outcome == "death" else last_hp
+         tics, final_hp, kills, damage_taken = collect_episode_metrics(
+            game, outcome, last_tic, last_hp, last_kills, last_damage_taken
+         )
+         append_result_csv(
+            results_csv, mode_label, skill, seed, outcome, tics, final_hp, kills, damage_taken
+         )
          stats = agent_logic.get_occupancy_stats()
          rstate = agent_logic.get_route_debug_state() if route_path else None
          ep_failures = rstate["failures"] if rstate else []
@@ -788,11 +1142,14 @@ def run_benchmark(
 
          results.append(
             {
+               "skill": skill,
                "seed": seed,
                "outcome": outcome,
                "tics": tics,
                "steps": step,
                "hp": final_hp,
+               "kills": kills,
+               "damage_taken": damage_taken,
                "free_cells": stats["free_cells"],
                "raw_occupied_cells": stats["raw_occupied_cells"],
                "inflated_cells": stats["inflated_cells"],
@@ -805,7 +1162,8 @@ def run_benchmark(
          fail_str = f" | failures={len(ep_failures)}" if route_path else ""
          print(
             f"  Ep {ep + 1:2d}/{n_episodes} (seed={seed}): outcome={outcome:9s} | "
-            f"tics={tics:5d} | hp={final_hp:5.1f} | explored={explored:4d} (free={stats['free_cells']:4d}, "
+            f"tics={tics:5d} | hp={final_hp:5.1f} | kills={kills:2d} | dmg={damage_taken:5.1f} | "
+            f"explored={explored:4d} (free={stats['free_cells']:4d}, "
             f"raw_occ={stats['raw_occupied_cells']:3d}, inf={stats['inflated_cells']:3d}) | "
             f"latency={mean_lat:.3f} ms/step{fail_str}"
          )
@@ -843,10 +1201,13 @@ def run_benchmark(
    timeouts = [r for r in results if r["outcome"] in ("timeout", "max_steps")]
    all_tics = [r["tics"] for r in results]
    all_hps = [r["hp"] for r in results]
+   all_kills = [r["kills"] for r in results]
+   all_dmg = [r["damage_taken"] for r in results]
    all_explored = [r["explored_cells"] for r in results]
    all_free = [r["free_cells"] for r in results]
 
    print("\n=== Benchmark Summary ===")
+   print(f"  Skill:           {format_skill_label(skill)}")
    print(f"  Episodes:        {n} (seeds {base_seed}..{base_seed + n - 1})")
    print(f"  Completion rate: {len(exits)}/{n} ({100.0 * len(exits) / n:.1f}%)")
    print(f"  Deaths:          {len(deaths)}/{n} ({100.0 * len(deaths) / n:.1f}%)")
@@ -870,6 +1231,12 @@ def run_benchmark(
       f"  Final HP:        mean={np.mean(all_hps):.1f} (min={min(all_hps):.1f}, max={max(all_hps):.1f})"
    )
    print(
+      f"  Kills:           mean={np.mean(all_kills):.1f} (min={min(all_kills)}, max={max(all_kills)})"
+   )
+   print(
+      f"  Damage taken:    mean={np.mean(all_dmg):.1f} (min={min(all_dmg):.1f}, max={max(all_dmg):.1f})"
+   )
+   print(
       f"  Explored cells:  mean={np.mean(all_explored):.1f} (min={min(all_explored)}, max={max(all_explored)}) | "
       f"free mean={np.mean(all_free):.1f} (min={min(all_free)}, max={max(all_free)})"
    )
@@ -882,6 +1249,8 @@ def run_benchmark(
    if route_path:
       total_fails = sum(len(r["failures"]) for r in results)
       print(f"  Failure points:  {total_fails} logged across {n} episodes")
+   if results_csv:
+      print(f"  Results CSV:     {results_csv}")
 
 
 def create_manual_game(
@@ -937,7 +1306,10 @@ def run_manual(
    resolution="800x600",
    episode_timeout=10500,
    log_csv=None,
+   seed=None,
+   results_csv=None,
 ):
+   print(f"Active skill: {format_skill_label(skill)}")
    game = create_manual_game(
       wad_path=wad_path,
       map_name=map_name,
@@ -958,20 +1330,38 @@ def run_manual(
 
    try:
       for ep in range(episodes):
-         print(f"Manual episode {ep + 1}/{episodes} — Map: {map_name}, Skill: {skill}")
+         ep_seed = (seed + ep) if seed is not None else None
+         if ep_seed is not None:
+            game.set_seed(ep_seed)
+         seed_str = f", Seed: {ep_seed}" if ep_seed is not None else ""
+         print(
+            f"Manual episode {ep + 1}/{episodes} — Map: {map_name}, "
+            f"Skill: {format_skill_label(skill)}{seed_str}"
+         )
          game.new_episode()
          ep_rows = []
          last_logged_tic = -1
+         last_tic = 0
+         last_hp = 100.0
+         last_kills = 0
+         last_damage_taken = 0.0
          interrupted = False
 
          try:
             while not game.is_episode_finished():
                # Advances simulation while capturing your keyboard & mouse input
                game.advance_action()
-               if csv_writer is not None:
-                  state = game.get_state()
-                  if state is not None and state.tic != last_logged_tic:
-                     gv = state.game_variables
+               state = game.get_state()
+               if state is not None:
+                  last_tic = int(state.tic)
+                  gv = state.game_variables
+                  if gv is not None and len(gv) > 0:
+                     last_hp = float(gv[0])
+                     if len(gv) > 5:
+                        last_kills = int(round(float(gv[5])))
+                     if len(gv) > 6:
+                        last_damage_taken = float(gv[6])
+                  if csv_writer is not None and state.tic != last_logged_tic:
                      last_act = game.get_last_action()
                      use_pressed = (
                         1 if (last_act is not None and len(last_act) > USE_BUTTON_INDEX and last_act[USE_BUTTON_INDEX])
@@ -994,18 +1384,27 @@ def run_manual(
             print("\nStopped manual play.")
 
          outcome = classify_episode_outcome(game, episode_timeout, interrupted=interrupted)
+         ep_tics, final_hp, kills, damage_taken = collect_episode_metrics(
+            game, outcome, last_tic, last_hp, last_kills, last_damage_taken
+         )
+         append_result_csv(
+            results_csv, "manual", skill, ep_seed, outcome, ep_tics, final_hp, kills, damage_taken
+         )
          if csv_writer is not None:
             if ep_rows:
                for row in ep_rows:
                   csv_writer.writerow(row + [outcome])
             else:
-               csv_writer.writerow([ep + 1, int(game.get_episode_time()), "", "", "", 0, outcome])
+               csv_writer.writerow([ep + 1, ep_tics, "", "", "", 0, outcome])
             csv_file.flush()
 
          print(
-            f"Episode {ep + 1} finished (outcome: {outcome}, tics: {game.get_episode_time()}). "
+            f"Episode {ep + 1} finished (skill: {skill}, outcome: {outcome}, tics: {ep_tics}, "
+            f"hp: {final_hp:.1f}, kills: {kills}, dmg_taken: {damage_taken:.1f}). "
             f"Total reward: {game.get_total_reward()}"
          )
+         if results_csv:
+            print(f"  Logged episode metrics to: {results_csv}")
          if interrupted:
             break
    finally:
@@ -1021,7 +1420,13 @@ def parse_args():
    parser.add_argument(
       "--log-csv",
       default=None,
-      help="In --manual mode, log position, angle, tic, USE presses, and outcome to CSV",
+      help="In --manual mode, log per-tic position, angle, tic, USE presses, and outcome to CSV",
+   )
+   parser.add_argument(
+      "--results-csv",
+      default=None,
+      metavar="PATH",
+      help="Append episode summary metrics (mode, skill, seed, outcome, tics, hp, kills, damage_taken) to CSV (works for --manual, agent, --route, --watch, --benchmark)",
    )
    parser.add_argument(
       "--benchmark",
@@ -1059,7 +1464,13 @@ def parse_args():
    )
    parser.add_argument("--wad", default="freedoom2.wad", help="Path to IWAD file")
    parser.add_argument("--map", dest="map_name", default="map01", help="Map name (e.g., map01)")
-   parser.add_argument("--skill", type=int, default=2, help="Doom skill level (1-5)")
+   parser.add_argument(
+      "--skill",
+      type=int,
+      default=2,
+      choices=[1, 2, 3, 4, 5],
+      help="Doom skill level (1-5, default: 2)",
+   )
    parser.add_argument("--episodes", type=int, default=1, help="Number of episodes to run")
    parser.add_argument(
       "--res",
@@ -1075,7 +1486,31 @@ def parse_args():
    parser.add_argument(
       "--watch",
       action="store_true",
-      help="Real-time watch mode (runs agent logic at benchmark 160x120 res, scales display to 800x600 at ~35 FPS)",
+      help="Real-time watch mode (renders at 800x600 by default, downscales buffers to 160x120 for logic, steady 35 FPS)",
+   )
+   parser.add_argument(
+      "--smooth",
+      action="store_true",
+      help="Smooth viewing mode: limit turn per tic (default 12 deg/tic) and disable SR40 strafe-running",
+   )
+   parser.add_argument(
+      "--max-turn",
+      type=float,
+      default=12.0,
+      metavar="DEG",
+      help="Max degrees per tic when --smooth is enabled (default: 12.0)",
+   )
+   parser.add_argument(
+      "--record",
+      default=None,
+      metavar="PATH",
+      help="Record ViZDoom episode(s) to a Doom lump file (.lmp) via game.new_episode(PATH)",
+   )
+   parser.add_argument(
+      "--replay",
+      default=None,
+      metavar="PATH",
+      help="Replay a recorded ViZDoom episode (.lmp) at high resolution and steady 35 FPS",
    )
    parser.add_argument(
       "--frame-skip",
@@ -1100,7 +1535,16 @@ def parse_args():
 
 if __name__ == "__main__":
    args = parse_args()
-   if args.manual:
+   if args.replay:
+      run_replay(
+         replay_path=args.replay,
+         wad_path=args.wad,
+         map_name=args.map_name,
+         skill=args.skill,
+         resolution=args.res or "800x600",
+         episode_timeout=args.episode_timeout,
+      )
+   elif args.manual:
       run_manual(
          wad_path=args.wad,
          map_name=args.map_name,
@@ -1109,6 +1553,8 @@ if __name__ == "__main__":
          resolution=args.res or "800x600",
          episode_timeout=args.episode_timeout,
          log_csv=args.log_csv,
+         seed=args.seed,
+         results_csv=args.results_csv,
       )
    elif args.benchmark > 0:
       run_benchmark(
@@ -1125,14 +1571,18 @@ if __name__ == "__main__":
          save_map=args.save_map,
          exit_goal=args.exit_goal,
          route_path=args.route,
+         smooth=args.smooth,
+         max_turn_deg=args.max_turn,
+         results_csv=args.results_csv,
       )
    else:
+      default_res = "800x600" if args.watch else "160x120"
       run_agent(
          wad_path=args.wad,
          map_name=args.map_name,
          skill=args.skill,
          episodes=args.episodes,
-         resolution=args.res or "160x120",
+         resolution=args.res or default_res,
          window_visible=args.visible,
          frame_skip=1 if args.watch else args.frame_skip,
          max_steps=args.max_steps,
@@ -1142,4 +1592,8 @@ if __name__ == "__main__":
          exit_goal=args.exit_goal,
          route_path=args.route,
          seed=args.seed,
+         smooth=args.smooth,
+         max_turn_deg=args.max_turn,
+         record_path=args.record,
+         results_csv=args.results_csv,
       )

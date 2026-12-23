@@ -19,7 +19,9 @@ Current snapshot of the workspace, active ViZDoom configuration, calibrated sens
   - **Phase 2 — Part 4 (Combat Override, Pickup Memory, Optional `--exit X Y` Goal): Complete** — Expanded grid to `320x320` (`5120x5120` Doom units) to cover full `map01` bounds from [run1.csv](file:///c:/Users/yaaas/Desktop/AI%20Project/run1.csv). Added living-monster combat override (ignores pickups, corpses, projectiles, and self; aims at nearest threat, fires only when aligned, strafes while fighting, and resumes previous goal), seen health/ammo pickup memory and A* pathing when `health < 55` or `ammo < 15`, and optional `--exit X Y` CLI goal in [main.py](file:///c:/Users/yaaas/Desktop/AI%20Project/main.py) (`set_exit_goal` / `clear_exit_goal`). Eliminated all benchmark deaths (`5/5 -> 0/5`).
   - **Phase 2 — Part 5 (`--route` Replay & Permanent Window-Frontier Blacklist): Complete** — Added `--route CSV_PATH` mode in [main.py](file:///c:/Users/yaaas/Desktop/AI%20Project/main.py) and [agent_logic.pyx](file:///c:/Users/yaaas/Desktop/AI%20Project/agent_logic.pyx) while keeping default exploration mode unchanged. Extracts merged door/exit `USE` actions `(x, y, angle)` and simplifies trails via `<=16`-unit self-loop shortcutting + `8`-unit RDP (`11,856.6 -> 7,642.1` units, `81` waypoints, `4` doors + exit switch). Achieved initial **`5/5` (`100%`) completions**, **`0/5` deaths**, and **`1,636.8` mean tics** (`-1,007.2` vs `2,644` human reference).
   - **Phase 2 — Part 6 (`--route` Speed Optimization): Complete** — Profiled baseline tics (`41.5%` rejoin detours, `23.0%` fighting, `9.6%` door waits, `6.1%` turning, `5.4%` stuck recovery; `6.99 u/tic` overall / `8.68 u/tic` running) and eliminated `wp21-24`, `wp34-40`, and `wp57-67` stalls. Added `TURN_LEFT_RIGHT_DELTA` to `AGENT_BUTTONS` (index `9`, 10 channels total) for 1-tic turning, door facing, and combat aiming; added SR40 strafe-running (`forward + strafe + SPEED` at `±38.66°`) on clear straights; switched `--route` combat to selective move-and-shoot (engaging only route-blocking or survival-threatening monsters while projecting movement onto the route vector); replaced raw waypoint-distance rejoin with cross-track segment distance; added safe forward waypoint advancement, temporary 3×3 ledge blocking on stalls, and permanent blacklisting of stuck pickups; tightened `--route` pickup detours to `HP < 35` or `ammo < 6` within nearby A* range. Improved tuning seeds `1000–1004` from **`1,636.8` -> `612.4` mean tics** (`-62.6%`, `5/5` exits, `0/5` deaths, `0` stalls, `11.12 u/tic` overall) and validated on unused seeds `2000–2019` with **`20/20` (`100%`) exits**, **`0/20` deaths**, **`664.2` mean / `653.5` median / `798` worst tics**, and **`87.9` mean HP**. Exploration mode verified intact.
-  - **Pending (Phase 3+):** Bounding `build_nav_grid()`/`detect_frontiers()` scans to active explored bounds, direct vertical-profile window-sill detection for zero-trial exploration, and RL integration.
+  - **Phase 2 — Part 7 (`--watch` Clarity, 35 FPS Pacing, `--smooth`, `--record` & `--replay`): Complete** — Diagnosed `--watch` blur and apparent position jumps via pre-fix per-tic telemetry (`d_pos` smooth at `mean=10.54, max=21.47 u/tic` — zero teleports; apparent jumps caused by `69` single-tic yaw snaps `>15°/tic` up to `90.0°/tic` from uncapped `TURN_LEFT_RIGHT_DELTA` + SR40 `±38.66°` flips; blur caused by `5×` upscaling of `160x120` framebuffer to `800x600`). Updated `--watch` in [main.py](file:///c:/Users/yaaas/Desktop/AI%20Project/main.py) to render natively at `800x600` while center-stride downscaling `screen_buf`/`depth_buf`/`labels_buf` and scaling `state.labels` bboxes to `160x120` for agent logic (`downscale_buffers_for_logic`), paced by a drift-free monotonic `_FramePacer` at steady `35.000 FPS` (`mean=28.571 ms`, `p5=28.56 ms`, `p50=28.57 ms`, `p95=28.58 ms`). Added `--smooth` (`--max-turn`, default `12.0°/tic`, disables SR40, `60°` forward cone) in [agent_logic.pyx](file:///c:/Users/yaaas/Desktop/AI%20Project/agent_logic.pyx) (`set_smooth_mode`), reducing max `|d_ang|` from `90.0°/tic` to `12.0°/tic` (`0` tics `>15°`). Added `--record PATH` (`game.new_episode(path)`) and `--replay PATH` (`game.replay_episode(path)` at `800x600`, `35` FPS). `--smooth` preserves **`5/5` (`100%`)** tuning exits (`+114.8` mean / `+79.0` median tics vs non-smooth) and **`20/20` (`100%`)** validation exits (`+35.0` mean / `+43.5` median tics vs non-smooth, `0` deaths).
+  - **Phase 2 — Part 8 (`--skill 1-5`, Unified `--results-csv` Logging, Multi-Skill Benchmark & Combat/Barrel Survival Fixes): Complete** — Validated `--skill 1-5` (`choices=[1..5]`) across `--route`, `--benchmark`, `--manual`, and `--watch` with explicit active-skill printing (`Active skill: N (<name>)`) and `--watch` HUD caption. Added `vzd.GameVariable.DAMAGE_TAKEN` (index `6`) and unified `--results-csv PATH` logging (`mode, skill, seed, outcome, tics, hp, kills, damage_taken`) shared by manual and agent runs in [main.py](file:///c:/Users/yaaas/Desktop/AI%20Project/main.py). Baseline `--route run1.csv` on `map01` (`seeds 1000..1009`) passed `10/10` on Skills `1–4` (`0` deaths) but failed **`9/10` (`90%`) deaths** on Skill `5` (Nightmare!). Diagnosed and fixed the top death causes in [agent_logic.pyx](file:///c:/Users/yaaas/Desktop/AI%20Project/agent_logic.pyx): opportunistic armor/weapon/medikit detours (with 35-tic timeout + blacklist), hitscanner-priority combat (`ShotgunGuy`/`ChaingunGuy` > `Zombieman` > blockers) without interrupting doors (except point-blank `<= 96 u`), tighter aim alignment (`<= 2.0°` far / `<= 3.5°` close or bbox center), off-FOV damage-reaction scan, `ShotgunGuy` spacing, and `ExplosiveBarrel` line-of-fire safety (eliminating `171–211` dmg barrel self-detonations). Improved Skill 5 on `1000..1009` from `1/10` (`10%`) -> `4/10` (`40%`), cut Skill 3/4 damage taken (`39.9 -> 17.2` on S3, `50.7 -> 36.0` on S4), and validated on unused `seeds 3000..3019` (`20/20` on Skills `1–3`, `19/20` on Skill `4`, `6/20` on Skill `5`, `0` timeouts).
+  - **Pending (Phase 3+):** Bounding `build_nav_grid()`/`detect_frontiers()` scans to active explored bounds, direct vertical-profile window-sill detection for zero-trial exploration, fixing rare `wp[36..40]` pit-rejoin loops (`seed=3014` on Skill 5), and RL integration.
 
 ---
 
@@ -31,17 +33,20 @@ Entry point: [main.py](file:///c:/Users/yaaas/Desktop/AI%20Project/main.py)
 |---|---|---|---|---|---|
 | **AI Agent (fast/headless)** | *(default)* | `vzd.Mode.PLAYER` | `160x120` | Headless (`--visible` optional), unthrottled; `--seed`, `--save-map PATH`, `--route CSV` optional | `RGB24` screen, `depth_buffer` (`uint8`), `labels_buffer` (`uint8`) |
 | **AI Benchmark (seeded)** | `--benchmark N` | `vzd.Mode.PLAYER` | `160x120` | Headless, `N` seeded episodes (`--seed`, default `1000`), reports completion/tics/deaths/HP/explored/latency/failures | `RGB24` screen, `depth_buffer` (`uint8`), `labels_buffer` (`uint8`) |
-| **AI Watch (real-time)** | `--watch` | `vzd.Mode.PLAYER` | `160x120` logic -> `800x600` display | Headless ViZDoom (`160x120`, matches benchmark bit-exact) upscaled to `800x600` `pygame-ce` window at `35` FPS (`frame_skip=1`, supports `--route`, `--seed`) | `RGB24` screen, `depth_buffer` (`uint8`), `labels_buffer` (`uint8`) |
+| **AI Watch (real-time)** | `--watch` | `vzd.Mode.PLAYER` | `800x600` render -> `160x120` logic | Native `800x600` render in `pygame-ce` window paced at steady `35.0` FPS (`_FramePacer`, `frame_skip=1`); downscales buffers & label bboxes to `160x120` for logic (supports `--route`, `--seed`, `--smooth`, `--record`) | `RGB24` screen, `depth_buffer` (`uint8`), `labels_buffer` (`uint8`) |
+| **ViZDoom Replay** | `--replay PATH` | `vzd.Mode.PLAYER` | `800x600` | Replays a recorded `.lmp` lump via `game.replay_episode(PATH)` at native `800x600` and steady `35.0` FPS | `RGB24` screen + `GAME_VARIABLES` |
 | **Human Play** | `--manual` | `vzd.Mode.ASYNC_SPECTATOR` | `800x600` | Visible + full HUD, `+use_mouse 1 +freelook 1`; `--log-csv PATH` optional | `RGB24` screen + `GAME_VARIABLES` |
 
 - **Supported 4:3 Resolutions (`RESOLUTIONS`):** `160x120`, `320x240`, `640x480`, `800x600`.
-- **Enabled `GAME_VARIABLES` Order (indices `0`–`5`):**
+- **Enabled `GAME_VARIABLES` Order (indices `0`–`6`):**
   1. `0`: `HEALTH`
   2. `1`: `AMMO2`
   3. `2`: `POSITION_X`
   4. `3`: `POSITION_Y`
   5. `4`: `ANGLE`
   6. `5`: `KILLCOUNT`
+  7. `6`: `DAMAGE_TAKEN`
+- **Unified Results CSV (`--results-csv PATH`):** Supported by `--manual`, default agent, `--route`, `--watch`, and `--benchmark`; appends `mode,skill,seed,outcome,tics,hp,kills,damage_taken`. `--skill 1-5` prints `Active skill: <N> (<name>)` in all modes.
 
 ---
 
@@ -115,6 +120,7 @@ Empirically verified against ViZDoom `1.3.3`:
   - `decide_action(screen_buf, depth_buf, labels_buf, game_vars, step, labels_meta=None) -> list[int]`
   - `set_exit_goal(wx, wy)` / `clear_exit_goal()`
   - `set_route(waypoints)` / `clear_route()` / `get_route_debug_state()`
+  - `set_smooth_mode(enabled, max_turn_deg=12.0)` / `get_smooth_mode()`
 
 ---
 
@@ -140,7 +146,32 @@ Empirically verified against ViZDoom `1.3.3`:
   - **Part 5 Baseline (`seeds 1000..1004`):** **`5/5` (`100.0%`) completions**, **`0/5` deaths**, tics **`1341, 1344, 1734, 2210, 1555`** (mean **`1636.8`**, median **`1555.0`**, worst **`2210`** vs `2644` human reference = **`-1007.2` tics**), final HP mean **`92.6`** (`min=83.0, max=100.0`), `6.99 u/tic` overall (`8.68 u/tic` running), `30` recoverable stalls (`wp21-24`, `wp34-40`, `wp57-67`, `wp80`), step latency mean **`0.436 ms`** / median **`0.402 ms`** / p95 **`0.607 ms`**.
   - **Part 6 Optimized — Tuning Set (`seeds 1000..1004`):** **`5/5` (`100.0%`) completions**, **`0/5` deaths**, tics **`655, 613, 606, 590, 598`** (mean **`612.4`**, median **`606.0`**, worst **`655`** vs `2644` human reference = **`-2031.6` tics**, **`-1024.4` tics / `-62.6%`** vs Part 5 baseline), final HP mean **`88.0`** (`min=70.0, max=100.0`), `11.12 u/tic` overall (`11.51 u/tic` running), **`0` failure/stall points**, step latency mean **`0.531 ms`** / median **`0.509 ms`** / p95 **`0.690 ms`**.
   - **Part 6 Optimized — Unused Validation Set (`seeds 2000..2019`):** **`20/20` (`100.0%`) completions**, **`0/20` deaths**, **`0/20` timeouts**, tics mean **`664.2`**, median **`653.5`**, best **`591`**, worst **`798`** (`-1979.8` tics vs `2644` human reference), final HP mean **`87.9`** (`min=68.0, max=102.0`), explored mean **`8165.9`** cells (`5990.4` free), `16` recoverable stalls across 20 episodes (all recovered), step latency mean **`0.535 ms`** / median **`0.507 ms`** / p95 **`0.713 ms`**.
-  - **`--watch` Parity Check (`--route run1.csv --seed 1000 --episode-timeout 5000`):** Without `--watch` vs with `--watch` (`160x120` ViZDoom logic upscaled to `800x600` `pygame-ce` window at `35` FPS) produced bit-exact identical results: **`655` vs `655` tics**, `outcome=exit`, `hp=95.0`, `free=6181`, `raw_occ=1091`, `inflated=1151`.
+  - **`--watch` Clarity, Pacing, `--smooth` & `--record`/`--replay` Verification (`--route run1.csv`, `skill=2`, timeout `5000`):**
+    - **Pre-fix `--watch` per-tic diagnostic (`seed=1000`, `160x120` upscaled to `800x600`, `pygame.Clock.tick(35)`):** `d_pos` smooth (`mean=10.54, p95=18.95, max=21.47 u/tic` — zero position teleports); `|d_ang|` had `mean=6.53°/tic`, `p95=36.02°/tic`, **`max=90.00°/tic`** (`69` tics `>15°`, `42` tics `>30°`, `21` tics `>50°`); `frame_dt` `mean=28.62 ms, std=0.68 ms, p5=27.72 ms, p95=29.58 ms`.
+    - **Post-fix `--watch --smooth` per-tic diagnostic (`seed=1000`, `800x600` native render, `160x120` downscaled logic, `_FramePacer(35)`):** `d_pos` `mean=9.69, p95=16.31, max=18.93 u/tic`; `|d_ang|` `mean=5.16°/tic`, `p95=12.00°/tic`, **`max=12.00°/tic`** (**`0` tics `>15°`**, **`0` tics `>30°`**); `frame_dt` **`mean=28.571 ms`**, **`p5=28.56 ms, p50=28.57 ms, p95=28.58 ms`**.
+    - **High-Res Downscaled Parity (`--res 800x600`, non-smooth, `seeds 1000..1004`):** **`5/5` (`100%`) exits**, **`0/5` deaths**, `0` failures, tics **`589, 613, 606, 590, 598`** (mean **`599.2`**, median **`598.0`** vs `612.4` / `606.0` at `160x120`; 4/5 seeds bit-exact).
+    - **`--smooth` Tic Difference — Tuning Set (`seeds 1000..1004`, `160x120`):** **`5/5` (`100%`) exits**, **`0/5` deaths**, tics **`667, 799, 800, 685, 685`** (mean **`727.2`**, median **`685.0`**, mean HP **`84.0`**) vs non-smooth `612.4` / `606.0` -> **`+114.8` tics (`+18.7%`) mean**, **`+79.0` tics (`+13.0%`) median** (still **`-1,916.8` tics** vs `2,644` human reference).
+    - **`--smooth` Tic Difference — Unused Validation Set (`seeds 2000..2019`, `160x120`):** **`20/20` (`100%`) exits**, **`0/20` deaths**, **`0/20` timeouts**, tics mean **`699.2`**, median **`697.0`**, best **`665`**, worst **`751`**, mean HP **`87.9`** vs non-smooth `664.2` / `653.5` / `798` -> **`+35.0` tics (`+5.3%`) mean**, **`+43.5` tics (`+6.7%`) median** (`-47` tics better worst-case!).
+    - **`--record` / `--replay` Verification:** Recorded headless `160x120` `--smooth --seed 1000` to `.lmp` (`3,332` bytes) and replayed natively at `800x600` (`35` FPS) with exact frame count match (`789` frames, `outcome=exit`).
+  - **Multi-Skill `--route run1.csv` Benchmark (`map01`, `160x120`, timeout `5000`):**
+    - **Baseline Tuning Set (`seeds 1000..1009`, before behavior changes):**
+      - Skill 1: `10/10` (`100%`), `0` deaths, exit tics `615.0` mean / `598.5` med, HP `96.7`, kills `4.6`, dmg `5.4`.
+      - Skill 2: `10/10` (`100%`), `0` deaths, exit tics `606.3` mean / `598.0` med, HP `88.0`, kills `4.3`, dmg `14.2`.
+      - Skill 3: `10/10` (`100%`), `0` deaths, exit tics `709.5` mean / `698.5` med, HP `62.0`, kills `7.2`, dmg `39.9`.
+      - Skill 4: `10/10` (`100%`), `0` deaths, exit tics `715.3` mean / `710.5` med, HP `51.2`, kills `10.8`, dmg `50.7`.
+      - Skill 5: **`1/10` (`10%`)**, **`9/10` deaths** (`1000..1005, 1007..1009`), exit tics `773.0`, HP `0.4`, kills `8.6`, dmg `104.2`.
+    - **Tuned Set (`seeds 1000..1009`, armor/weapon/medikit detours + hitscanner combat + barrel safety):**
+      - Skill 1: `10/10` (`100%`), `0` deaths, exit tics `692.5` mean / `692.0` med, HP `96.8`, kills `6.0`, dmg `5.2`.
+      - Skill 2: `10/10` (`100%`), `0` deaths, exit tics `714.1` mean / `714.0` med, HP `94.0`, kills `6.5`, dmg `8.8`.
+      - Skill 3: `10/10` (`100%`), `0` deaths, exit tics `752.8` mean / `754.5` med, HP `88.6`, kills `10.0`, dmg `17.2`.
+      - Skill 4: `9/10` (`90%`), `1` death (`seed=1005`, tic `497`, dmg `102`), exit tics `868.7` mean / `840.0` med, HP `69.3`, kills `13.5`, dmg `36.0`.
+      - Skill 5: `4/10` (`40%`), `6` deaths (`1000, 1001, 1004, 1005, 1007, 1008`), exit tics `829.0` mean / `815.0` med, HP `5.8`, kills `11.2`, dmg `98.1`.
+    - **Unused Validation Set (`seeds 3000..3019`, 20 episodes/skill):**
+      - Skill 1: **`20/20` (`100%`)**, `0` deaths, exit tics `698.2` mean / `711.5` med (`589–760`), HP `97.7`, kills `6.1`, dmg `4.4`.
+      - Skill 2: **`20/20` (`100%`)**, `0` deaths, exit tics `709.9` mean / `707.5` med (`617–859`), HP `90.6`, kills `6.0`, dmg `12.4`.
+      - Skill 3: **`20/20` (`100%`)**, `0` deaths, exit tics `739.8` mean / `721.0` med (`664–874`), HP `89.7` (`min=75.0`), kills `9.8`, dmg `16.3`.
+      - Skill 4: **`19/20` (`95%`)**, `1` death (`seed=3009`, tic `861`, dmg `105`), exit tics `834.7` mean / `846.0` med (`701–959`), HP `61.4`, kills `13.8`, dmg `42.8`.
+      - Skill 5: **`6/20` (`30%`)**, `14` deaths (`3001..3005, 3007, 3008, 3011..3014, 3017..3019`; `0` timeouts; `seed=3014` stuck at `wp[36..40]`), exit tics `851.8` mean / `851.0` med (`786–952`), HP `5.5` (`max=29.0`), kills `10.2`, dmg `102.1`.
 
 ---
 
@@ -157,15 +188,19 @@ Empirically verified against ViZDoom `1.3.3`:
 # Run AI agent mode with optional --exit goal and debug PNG
 .\vizdoom_env\Scripts\python.exe main.py --max-steps 3500 --exit 228.0 -648.2 --save-map debug_occupancy_map.png
 
-# Run seeded benchmark (N episodes) in --route mode
-.\vizdoom_env\Scripts\python.exe main.py --route run1.csv --benchmark 5 --seed 1000 --episode-timeout 5000 --save-map debug_occupancy_map.png
+# Run seeded benchmark (N episodes) in --route mode with --skill 1-5 and unified --results-csv
+.\vizdoom_env\Scripts\python.exe main.py --route run1.csv --skill 4 --benchmark 20 --seed 3000 --episode-timeout 5000 --results-csv results.csv
 
 # Run seeded benchmark (N episodes) in default exploration mode with optional --exit goal
 .\vizdoom_env\Scripts\python.exe main.py --benchmark 5 --episode-timeout 3500 --exit 228.0 -648.2 --save-map debug_occupancy_map.png
 
-# Watch AI agent play in real time (160x120 benchmark logic upscaled to 800x600, ~35 FPS)
-.\vizdoom_env\Scripts\python.exe main.py --route run1.csv --seed 1000 --watch
+# Watch AI agent play in real time (native 800x600 render, 160x120 downscaled logic, steady 35 FPS)
+.\vizdoom_env\Scripts\python.exe main.py --route run1.csv --seed 1000 --watch --smooth
 
-# Run manual human-play mode with optional CSV telemetry logging
-.\vizdoom_env\Scripts\python.exe main.py --manual --log-csv run1.csv
+# Record a ViZDoom episode (.lmp) headless and replay it crisply at 800x600 / 35 FPS
+.\vizdoom_env\Scripts\python.exe main.py --route run1.csv --seed 1000 --smooth --record demo.lmp
+.\vizdoom_env\Scripts\python.exe main.py --replay demo.lmp
+
+# Run manual human-play mode with --skill 1-5, trajectory CSV (--log-csv), and unified summary CSV (--results-csv)
+.\vizdoom_env\Scripts\python.exe main.py --manual --skill 3 --seed 1000 --log-csv run1.csv --results-csv results.csv
 ```
