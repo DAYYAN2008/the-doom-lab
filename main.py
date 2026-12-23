@@ -12,6 +12,9 @@ import agent_logic
 
 
 USE_BUTTON_INDEX = 7
+ROUTE_WP_MOVE = 0
+ROUTE_WP_DOOR = 1
+ROUTE_WP_EXIT = 2
 
 
 AGENT_BUTTONS = [
@@ -265,6 +268,167 @@ def save_nav_debug_png(
    _write_png_rgb(filepath, img)
 
 
+def _rdp_simplify(pts, eps):
+   """Ramer-Douglas-Peucker simplification keeping all segments within eps units of trail."""
+   if len(pts) <= 2:
+      return list(pts)
+   x0, y0 = pts[0]
+   x1, y1 = pts[-1]
+   dx = x1 - x0
+   dy = y1 - y0
+   l2 = dx * dx + dy * dy
+   max_d = -1.0
+   split_idx = 0
+   for i in range(1, len(pts) - 1):
+      px, py = pts[i]
+      if l2 < 1e-9:
+         d = math.hypot(px - x0, py - y0)
+      else:
+         t = max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / l2))
+         d = math.hypot(px - (x0 + t * dx), py - (y0 + t * dy))
+      if d > max_d:
+         max_d = d
+         split_idx = i
+   if max_d > eps:
+      left = _rdp_simplify(pts[: split_idx + 1], eps)
+      right = _rdp_simplify(pts[split_idx:], eps)
+      return left[:-1] + right
+   return [pts[0], pts[-1]]
+
+
+def _shortcut_self_loops(pts, tol):
+   """Remove backtracking self-loops where the trail returns within tol units of itself."""
+   if len(pts) <= 2:
+      return list(pts)
+   out = [pts[0]]
+   i = 0
+   n = len(pts)
+   while i < n - 1:
+      best_j = i + 1
+      xi, yi = pts[i]
+      for j in range(n - 1, i + 1, -1):
+         if math.hypot(pts[j][0] - xi, pts[j][1] - yi) <= tol:
+            best_j = j
+            break
+      i = best_j
+      out.append(pts[i])
+   return out
+
+
+def load_route_from_csv(csv_path, use_merge_dist=96.0, loop_tol=16.0, rdp_eps=8.0):
+   """Extract simplified waypoints and merged USE actions (pos, angle) from a manual telemetry CSV.
+
+   Returns (waypoints, meta) where each waypoint is (x, y, action_type, use_angle):
+     - action_type 0 (ROUTE_WP_MOVE): normal waypoint
+     - action_type 1 (ROUTE_WP_DOOR): required door USE action
+     - action_type 2 (ROUTE_WP_EXIT): exit switch USE action
+   """
+   by_ep = {}
+   ep_outcome = {}
+   with open(csv_path, "r", newline="", encoding="utf-8") as f:
+      for row in csv.DictReader(f):
+         if not row.get("pos_x") or not row.get("pos_y"):
+            continue
+         ep = int(row.get("episode", 1))
+         by_ep.setdefault(ep, []).append(
+            (
+               int(row["tic"]),
+               float(row["pos_x"]),
+               float(row["pos_y"]),
+               float(row["angle"]),
+               int(row.get("use_pressed", 0)),
+            )
+         )
+         ep_outcome[ep] = (row.get("outcome") or "").strip().lower()
+
+   if not by_ep:
+      raise ValueError(f"No valid trajectory rows found in {csv_path}")
+
+   chosen_ep = next((ep for ep, out in ep_outcome.items() if out == "exit"), sorted(by_ep)[0])
+   rows = by_ep[chosen_ep]
+   outcome = ep_outcome.get(chosen_ep, "")
+
+   # Compute cumulative trail distance for clustering USE presses safely
+   cum_dist = [0.0] * len(rows)
+   for i in range(1, len(rows)):
+      cum_dist[i] = cum_dist[i - 1] + math.hypot(
+         rows[i][1] - rows[i - 1][1], rows[i][2] - rows[i - 1][2]
+      )
+
+   # Merge repeated USE presses at the same door (keeping the final press where the door opened)
+   use_rows = [i for i, r in enumerate(rows) if r[4] == 1]
+   use_clusters = []
+   for idx in use_rows:
+      if not use_clusters:
+         use_clusters.append([idx])
+      else:
+         prev_idx = use_clusters[-1][-1]
+         euclid_d = math.hypot(rows[idx][1] - rows[prev_idx][1], rows[idx][2] - rows[prev_idx][2])
+         trail_d = cum_dist[idx] - cum_dist[prev_idx]
+         if euclid_d <= use_merge_dist and trail_d <= 160.0:
+            use_clusters[-1].append(idx)
+         else:
+            use_clusters.append([idx])
+
+   use_anchors = []
+   for c_idx, cluster in enumerate(use_clusters):
+      a_idx = cluster[-1]
+      is_last = c_idx == len(use_clusters) - 1
+      dist_to_end = math.hypot(rows[-1][1] - rows[a_idx][1], rows[-1][2] - rows[a_idx][2])
+      is_exit = is_last and outcome == "exit" and (len(rows) - 1 - a_idx <= 5 or dist_to_end <= 48.0)
+      act_type = ROUTE_WP_EXIT if is_exit else ROUTE_WP_DOOR
+      use_anchors.append((a_idx, act_type, rows[a_idx][3]))
+
+   anchor_indices = [0] + [a[0] for a in use_anchors]
+   anchor_meta = {a[0]: (a[1], a[2]) for a in use_anchors}
+   if anchor_indices[-1] != len(rows) - 1:
+      anchor_indices.append(len(rows) - 1)
+
+   waypoints = []
+   for seg_i in range(len(anchor_indices) - 1):
+      a = anchor_indices[seg_i]
+      b = anchor_indices[seg_i + 1]
+      if b < a:
+         continue
+      seg_pts = [(rows[i][1], rows[i][2]) for i in range(a, b + 1)]
+      seg_pts = _shortcut_self_loops(seg_pts, loop_tol)
+      seg_pts = _rdp_simplify(seg_pts, rdp_eps)
+      start_k = 0 if seg_i == 0 else 1
+      for k in range(start_k, len(seg_pts)):
+         x, y = seg_pts[k]
+         if k == len(seg_pts) - 1 and b in anchor_meta:
+            act_type, use_ang = anchor_meta[b]
+            waypoints.append((x, y, act_type, use_ang))
+         else:
+            waypoints.append((x, y, ROUTE_WP_MOVE, 0.0))
+
+   simp_len = 0.0
+   for i in range(1, len(waypoints)):
+      simp_len += math.hypot(waypoints[i][0] - waypoints[i - 1][0], waypoints[i][1] - waypoints[i - 1][1])
+
+   ref_tics = rows[-1][0] - rows[0][0]
+   meta = {
+      "csv_path": csv_path,
+      "episode": chosen_ep,
+      "outcome": outcome,
+      "raw_rows": len(rows),
+      "raw_length": cum_dist[-1],
+      "simplified_length": simp_len,
+      "reference_tics": ref_tics,
+      "num_waypoints": len(waypoints),
+      "doors": [
+         (i, wp[0], wp[1], wp[3])
+         for i, wp in enumerate(waypoints)
+         if wp[2] == ROUTE_WP_DOOR
+      ],
+      "exit": next(
+         ((i, wp[0], wp[1], wp[3]) for i, wp in enumerate(waypoints) if wp[2] == ROUTE_WP_EXIT),
+         None,
+      ),
+   }
+   return waypoints, meta
+
+
 def classify_episode_outcome(game, episode_timeout, stopped_by_max_steps=False, interrupted=False):
    """Classify how an episode ended: exit, death, timeout, max_steps, or interrupted."""
    if interrupted:
@@ -293,14 +457,28 @@ def run_agent(
    watch=False,
    save_map=None,
    exit_goal=None,
+   route_path=None,
 ):
    if frame_skip < 1:
       raise ValueError("frame_skip must be >= 1")
 
-   if exit_goal is not None:
-      agent_logic.set_exit_goal(float(exit_goal[0]), float(exit_goal[1]))
-   else:
+   route_meta = None
+   if route_path:
+      waypoints, route_meta = load_route_from_csv(route_path)
+      agent_logic.set_route(waypoints)
       agent_logic.clear_exit_goal()
+      print(
+         f"Route loaded from {route_path}: {route_meta['num_waypoints']} waypoints "
+         f"({len(route_meta['doors'])} doors, exit={'yes' if route_meta['exit'] else 'no'}), "
+         f"length {route_meta['raw_length']:.1f} -> {route_meta['simplified_length']:.1f} units "
+         f"(ref {route_meta['reference_tics']} tics)"
+      )
+   else:
+      agent_logic.clear_route()
+      if exit_goal is not None:
+         agent_logic.set_exit_goal(float(exit_goal[0]), float(exit_goal[1]))
+      else:
+         agent_logic.clear_exit_goal()
 
    if watch:
       window_visible = True
@@ -327,6 +505,7 @@ def run_agent(
          map_reset = False
          trajectory = []
          last_angle = 0.0
+         last_tic = 0
          stopped_by_max_steps = False
 
          while not game.is_episode_finished():
@@ -337,6 +516,7 @@ def run_agent(
             state = game.get_state()
             if state is None:
                break
+            last_tic = int(state.tic)
 
             screen_buf = state.screen_buffer
             depth_buf = state.depth_buffer
@@ -386,8 +566,11 @@ def run_agent(
          outcome = classify_episode_outcome(
             game, episode_timeout, stopped_by_max_steps=stopped_by_max_steps
          )
+         ep_tics = int(game.get_episode_time())
+         if ep_tics <= 0 and last_tic > 0:
+            ep_tics = last_tic
          print(
-            f"Episode {ep + 1} finished after {step} steps ({game.get_episode_time()} tics, outcome: {outcome}). "
+            f"Episode {ep + 1} finished after {step} steps ({ep_tics} tics, outcome: {outcome}). "
             f"Total reward: {total_reward:.2f} (engine total: {game.get_total_reward():.2f}) | "
             f"Map coverage — free: {stats['free_cells']}, raw_occ: {stats['raw_occupied_cells']}, "
             f"inflated: {stats['inflated_cells']}, unknown: {stats['unknown_cells']}"
@@ -404,6 +587,10 @@ def run_agent(
                path=pstate["path"],
             )
             print(f"  Saved nav debug PNG to: {save_map}")
+         if route_path:
+            rstate = agent_logic.get_route_debug_state()
+            if rstate["failures"]:
+               print(f"  Route failure points ({len(rstate['failures'])}): {rstate['failures']}")
    except KeyboardInterrupt:
       print("\nStopped agent run.")
    finally:
@@ -423,17 +610,36 @@ def run_benchmark(
    episode_timeout=10500,
    save_map=None,
    exit_goal=None,
+   route_path=None,
 ):
-   """Run N seeded episodes and report completion rate, tics, deaths, explored cells, and latency."""
+   """Run N seeded episodes and report completion rate, tics, deaths, HP, explored cells, latency, and failures."""
    if n_episodes < 1:
       raise ValueError("--benchmark N must be >= 1")
    if frame_skip < 1:
       raise ValueError("frame_skip must be >= 1")
 
-   if exit_goal is not None:
-      agent_logic.set_exit_goal(float(exit_goal[0]), float(exit_goal[1]))
-   else:
+   route_meta = None
+   if route_path:
+      waypoints, route_meta = load_route_from_csv(route_path)
+      agent_logic.set_route(waypoints)
       agent_logic.clear_exit_goal()
+      print(
+         f"Route loaded from {route_path}: {route_meta['num_waypoints']} waypoints "
+         f"({len(route_meta['doors'])} doors, exit={'yes' if route_meta['exit'] else 'no'}), "
+         f"length {route_meta['raw_length']:.1f} -> {route_meta['simplified_length']:.1f} units "
+         f"(ref {route_meta['reference_tics']} tics)"
+      )
+      for d_idx, dx, dy, dang in route_meta["doors"]:
+         print(f"  Door wp[{d_idx:2d}]: ({dx:7.1f}, {dy:7.1f}) ang={dang:5.1f} deg")
+      if route_meta["exit"]:
+         e_idx, ex, ey, eang = route_meta["exit"]
+         print(f"  Exit wp[{e_idx:2d}]: ({ex:7.1f}, {ey:7.1f}) ang={eang:5.1f} deg")
+   else:
+      agent_logic.clear_route()
+      if exit_goal is not None:
+         agent_logic.set_exit_goal(float(exit_goal[0]), float(exit_goal[1]))
+      else:
+         agent_logic.clear_exit_goal()
 
    game = create_agent_game(
       wad_path=wad_path,
@@ -466,6 +672,8 @@ def run_benchmark(
          ep_latencies_ms = []
          trajectory = []
          last_angle = 0.0
+         last_hp = 100.0
+         last_tic = 0
 
          while not game.is_episode_finished():
             if max_steps > 0 and step >= max_steps:
@@ -475,11 +683,13 @@ def run_benchmark(
             state = game.get_state()
             if state is None:
                break
+            last_tic = int(state.tic)
 
             screen_buf = state.screen_buffer
             depth_buf = state.depth_buffer
             labels_buf = state.labels_buffer
             game_vars = np.asarray(state.game_variables, dtype=np.float64)
+            last_hp = float(game_vars[0])
 
             if not map_reset:
                agent_logic.reset_occupancy_map(float(game_vars[2]), float(game_vars[3]))
@@ -506,10 +716,15 @@ def run_benchmark(
             step += 1
 
          tics = int(game.get_episode_time())
+         if tics <= 0 and last_tic > 0:
+            tics = last_tic
          outcome = classify_episode_outcome(
             game, episode_timeout, stopped_by_max_steps=stopped_by_max_steps
          )
+         final_hp = 0.0 if outcome == "death" else last_hp
          stats = agent_logic.get_occupancy_stats()
+         rstate = agent_logic.get_route_debug_state() if route_path else None
+         ep_failures = rstate["failures"] if rstate else []
          explored = stats["free_cells"] + stats["occupied_cells"]
          mean_lat = float(np.mean(ep_latencies_ms)) if ep_latencies_ms else 0.0
          all_latencies_ms.extend(ep_latencies_ms)
@@ -521,19 +736,29 @@ def run_benchmark(
                "outcome": outcome,
                "tics": tics,
                "steps": step,
+               "hp": final_hp,
                "free_cells": stats["free_cells"],
                "raw_occupied_cells": stats["raw_occupied_cells"],
                "inflated_cells": stats["inflated_cells"],
                "explored_cells": explored,
                "mean_latency_ms": mean_lat,
+               "failures": ep_failures,
+               "final_wp": rstate["wp_index"] if rstate else None,
             }
          )
+         fail_str = f" | failures={len(ep_failures)}" if route_path else ""
          print(
             f"  Ep {ep + 1:2d}/{n_episodes} (seed={seed}): outcome={outcome:9s} | "
-            f"tics={tics:5d} | explored={explored:4d} (free={stats['free_cells']:4d}, "
+            f"tics={tics:5d} | hp={final_hp:5.1f} | explored={explored:4d} (free={stats['free_cells']:4d}, "
             f"raw_occ={stats['raw_occupied_cells']:3d}, inf={stats['inflated_cells']:3d}) | "
-            f"latency={mean_lat:.3f} ms/step"
+            f"latency={mean_lat:.3f} ms/step{fail_str}"
          )
+         if ep_failures:
+            for fl in ep_failures:
+               print(
+                  f"    [fail] step={fl['step']} wp[{fl['wp_idx']}] ({fl['x']}, {fl['y']}) "
+                  f"reason={fl['reason']}"
+               )
 
       if save_map and results:
          pstate = agent_logic.get_planner_debug_state()
@@ -561,6 +786,7 @@ def run_benchmark(
    deaths = [r for r in results if r["outcome"] == "death"]
    timeouts = [r for r in results if r["outcome"] in ("timeout", "max_steps")]
    all_tics = [r["tics"] for r in results]
+   all_hps = [r["hp"] for r in results]
    all_explored = [r["explored_cells"] for r in results]
    all_free = [r["free_cells"] for r in results]
 
@@ -571,8 +797,12 @@ def run_benchmark(
    print(f"  Timeouts/Cap:    {len(timeouts)}/{n} ({100.0 * len(timeouts) / n:.1f}%)")
    if exits:
       exit_tics = [r["tics"] for r in exits]
+      ref_str = ""
+      if route_meta and route_meta.get("reference_tics"):
+         ref_t = route_meta["reference_tics"]
+         ref_str = f" vs ref {ref_t} ({np.mean(exit_tics) - ref_t:+.1f} tics)"
       print(
-         f"  Tics to finish:  mean={np.mean(exit_tics):.1f}, median={np.median(exit_tics):.1f} "
+         f"  Tics to finish:  mean={np.mean(exit_tics):.1f}, median={np.median(exit_tics):.1f}{ref_str} "
          f"(all episodes: mean={np.mean(all_tics):.1f}, median={np.median(all_tics):.1f})"
       )
    else:
@@ -580,6 +810,9 @@ def run_benchmark(
          f"  Tics to finish:  N/A (0 completions; all episodes: "
          f"mean={np.mean(all_tics):.1f}, median={np.median(all_tics):.1f})"
       )
+   print(
+      f"  Final HP:        mean={np.mean(all_hps):.1f} (min={min(all_hps):.1f}, max={max(all_hps):.1f})"
+   )
    print(
       f"  Explored cells:  mean={np.mean(all_explored):.1f} (min={min(all_explored)}, max={max(all_explored)}) | "
       f"free mean={np.mean(all_free):.1f} (min={min(all_free)}, max={max(all_free)})"
@@ -590,6 +823,9 @@ def run_benchmark(
          f"  Step latency:    mean={lat_arr.mean():.3f} ms, median={np.median(lat_arr):.3f} ms, "
          f"p95={np.percentile(lat_arr, 95):.3f} ms ({len(lat_arr)} steps)"
       )
+   if route_path:
+      total_fails = sum(len(r["failures"]) for r in results)
+      print(f"  Failure points:  {total_fails} logged across {n} episodes")
 
 
 def create_manual_game(
@@ -760,6 +996,12 @@ def parse_args():
       metavar=("X", "Y"),
       help="Optional world (X, Y) exit switch goal (agent heads for it once a known path exists)",
    )
+   parser.add_argument(
+      "--route",
+      default=None,
+      metavar="CSV_PATH",
+      help="Follow waypoints and USE actions extracted from a manual telemetry CSV (e.g., run1.csv)",
+   )
    parser.add_argument("--wad", default="freedoom2.wad", help="Path to IWAD file")
    parser.add_argument("--map", dest="map_name", default="map01", help="Map name (e.g., map01)")
    parser.add_argument("--skill", type=int, default=2, help="Doom skill level (1-5)")
@@ -827,6 +1069,7 @@ if __name__ == "__main__":
          episode_timeout=args.episode_timeout,
          save_map=args.save_map,
          exit_goal=args.exit_goal,
+         route_path=args.route,
       )
    else:
       run_agent(
@@ -842,4 +1085,5 @@ if __name__ == "__main__":
          watch=args.watch,
          save_map=args.save_map,
          exit_goal=args.exit_goal,
+         route_path=args.route,
       )

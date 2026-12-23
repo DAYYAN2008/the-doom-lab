@@ -47,6 +47,20 @@ DEF REC_DOOR_USE = 5
 DEF REC_DOOR_WAIT = 6
 DEF REC_EXIT_USE = 7
 
+# Route waypoint action types and door/exit state machine constants
+DEF ROUTE_WP_MOVE = 0
+DEF ROUTE_WP_DOOR = 1
+DEF ROUTE_WP_EXIT = 2
+
+DEF RDOOR_NONE = 0
+DEF RDOOR_FACE = 1
+DEF RDOOR_USE = 2
+DEF RDOOR_WAIT = 3
+DEF RDOOR_NUDGE = 4
+DEF RDOOR_EXIT_FACE = 5
+DEF RDOOR_EXIT_USE = 6
+DEF RDOOR_EXIT_WAIT = 7
+
 # Actor classification sets for Freedoom2 / Doom2 state.labels
 LIVING_MONSTER_NAMES = frozenset({
     "Zombieman", "ShotgunGuy", "ChaingunGuy", "DoomImp", "Demon", "Spectre",
@@ -128,9 +142,13 @@ cdef unsigned int _astar_stamp = 0
 cdef cnp.ndarray _blacklist_until_arr = np.zeros((GRID_SIZE_VAL, GRID_SIZE_VAL), dtype=np.int32)
 cdef cnp.ndarray _door_tried_until_arr = np.zeros((GRID_SIZE_VAL, GRID_SIZE_VAL), dtype=np.int32)
 cdef cnp.ndarray _temp_block_until_arr = np.zeros((GRID_SIZE_VAL, GRID_SIZE_VAL), dtype=np.int32)
+cdef cnp.ndarray _perm_block_arr = np.zeros((GRID_SIZE_VAL, GRID_SIZE_VAL), dtype=np.uint8)
+cdef cnp.ndarray _perm_blacklist_arr = np.zeros((GRID_SIZE_VAL, GRID_SIZE_VAL), dtype=np.uint8)
 cdef int[:, ::1] _blacklist_until_view = _blacklist_until_arr
 cdef int[:, ::1] _door_tried_until_view = _door_tried_until_arr
 cdef int[:, ::1] _temp_block_until_view = _temp_block_until_arr
+cdef unsigned char[:, ::1] _perm_block_view = _perm_block_arr
+cdef unsigned char[:, ::1] _perm_blacklist_view = _perm_blacklist_arr
 cdef int _current_step_num = 0
 
 cdef bint _has_goal = False
@@ -173,6 +191,23 @@ cdef bint _has_exit_goal = False
 cdef double _exit_world_x = 0.0
 cdef double _exit_world_y = 0.0
 cdef int _exit_check_step = -100
+
+# Route-following mode state (configured via set_route / clear_route)
+cdef bint _route_mode = False
+cdef list _route_waypoints = []      # list of (wx, wy, action_type, use_angle)
+cdef int _route_idx = 0
+cdef int _route_last_door_done = -1
+cdef bint _route_need_rejoin = False
+cdef int _route_rejoin_target_idx = -1
+cdef list _route_rejoin_path = []
+cdef int _route_rejoin_plan_step = -100
+cdef int _route_door_state = RDOOR_NONE
+cdef int _route_door_timer = 0
+cdef int _route_door_retries = 0
+cdef int _route_door_depth_before = 0
+cdef int _route_wp_stuck_count = 0
+cdef int _route_last_stuck_wp = -1
+cdef list _route_failures = []       # list of dicts: {step, wp_idx, x, y, action_type, reason}
 
 
 cpdef cnp.ndarray[cnp.uint8_t, ndim=1] build_dynamic_label_mask(object labels):
@@ -401,6 +436,10 @@ cpdef void reset_occupancy_map(double start_x, double start_y):
     global _dead_object_ids, _seen_health_pickups, _seen_ammo_pickups, _latest_labels
     global _last_killcount, _combat_target_id, _combat_strafe_dir, _combat_strafe_timer
     global _goal_is_pickup, _goal_is_exit, _pickup_target_id, _exit_check_step
+    global _route_idx, _route_last_door_done, _route_need_rejoin, _route_rejoin_target_idx
+    global _route_rejoin_path, _route_rejoin_plan_step, _route_door_state, _route_door_timer
+    global _route_door_retries, _route_door_depth_before, _route_wp_stuck_count
+    global _route_last_stuck_wp, _route_failures
     cdef int y, x
     for y in range(GRID_SIZE_VAL):
         for x in range(GRID_SIZE_VAL):
@@ -412,6 +451,8 @@ cpdef void reset_occupancy_map(double start_x, double start_y):
             _blacklist_until_view[y, x] = 0
             _door_tried_until_view[y, x] = 0
             _temp_block_until_view[y, x] = 0
+            _perm_block_view[y, x] = 0
+            _perm_blacklist_view[y, x] = 0
     _update_tick = 0
     _map_origin_x = start_x
     _map_origin_y = start_y
@@ -448,6 +489,48 @@ cpdef void reset_occupancy_map(double start_x, double start_y):
     _combat_strafe_timer = 0
     _pickup_target_id = -1
     _exit_check_step = -100
+    _route_idx = 0
+    _route_last_door_done = -1
+    _route_need_rejoin = False
+    _route_rejoin_target_idx = -1
+    _route_rejoin_path = []
+    _route_rejoin_plan_step = -100
+    _route_door_state = RDOOR_NONE
+    _route_door_timer = 0
+    _route_door_retries = 0
+    _route_door_depth_before = 0
+    _route_wp_stuck_count = 0
+    _route_last_stuck_wp = -1
+    _route_failures = []
+
+
+cpdef void set_route(list waypoints):
+    """Enable route-following mode with waypoints [(wx, wy, action_type, use_angle), ...]."""
+    global _route_mode, _route_waypoints
+    _route_waypoints = [
+        (float(wp[0]), float(wp[1]), int(wp[2]), float(wp[3]))
+        for wp in waypoints
+    ]
+    _route_mode = len(_route_waypoints) > 0
+
+
+cpdef void clear_route():
+    """Disable route-following mode and return to default exploration mode."""
+    global _route_mode, _route_waypoints
+    _route_mode = False
+    _route_waypoints = []
+
+
+cpdef dict get_route_debug_state():
+    """Return current route progress and logged failure points."""
+    return {
+        "route_mode": bool(_route_mode),
+        "wp_index": _route_idx,
+        "num_waypoints": len(_route_waypoints),
+        "door_state": _route_door_state,
+        "rejoining": bool(_route_need_rejoin),
+        "failures": list(_route_failures),
+    }
 
 
 cpdef void set_exit_goal(double wx, double wy):
@@ -650,6 +733,8 @@ cpdef dict update_occupancy_map(
 cdef inline bint _is_passable(int x, int y) noexcept nogil:
     cdef unsigned char v
     if x < 0 or x >= GRID_SIZE_VAL or y < 0 or y >= GRID_SIZE_VAL:
+        return False
+    if _perm_block_view[y, x] != 0 and _visited_grid_view[y, x] == 0:
         return False
     if _temp_block_until_view[y, x] > _current_step_num and _visited_grid_view[y, x] == 0:
         return False
@@ -947,6 +1032,17 @@ cdef void _blacklist_area(int gx, int gy, int radius, int until_step) noexcept n
                 _blacklist_until_view[y, x] = until_step
 
 
+cdef void _perm_blacklist_area(int gx, int gy, int radius) noexcept nogil:
+    cdef int y, x
+    cdef int y_lo = gy - radius if gy - radius >= 0 else 0
+    cdef int y_hi = gy + radius if gy + radius < GRID_SIZE_VAL else GRID_SIZE_VAL - 1
+    cdef int x_lo = gx - radius if gx - radius >= 0 else 0
+    cdef int x_hi = gx + radius if gx + radius < GRID_SIZE_VAL else GRID_SIZE_VAL - 1
+    for y in range(y_lo, y_hi + 1):
+        for x in range(x_lo, x_hi + 1):
+            _perm_blacklist_view[y, x] = 1
+
+
 cdef void _mark_door_tried(int gx, int gy, int radius, int until_step) noexcept nogil:
     cdef int y, x
     cdef int y_lo = gy - radius if gy - radius >= 0 else 0
@@ -1173,6 +1269,540 @@ cpdef dict get_planner_debug_state():
     }
 
 
+cdef int _measure_center_depth(const unsigned char[:, ::1] depth_buf) noexcept nogil:
+    """Return max depth in the center 16% horizon band (used to verify door opening)."""
+    cdef int h = depth_buf.shape[0]
+    cdef int w = depth_buf.shape[1]
+    cdef int y0 = <int>(HORIZON_TOP_FRAC_DEFAULT * h)
+    cdef int y1 = <int>(HORIZON_BOT_FRAC_DEFAULT * h)
+    cdef int u0 = <int>(0.42 * w)
+    cdef int u1 = <int>(0.58 * w)
+    cdef int y, u
+    cdef unsigned char d, max_d = 0
+    if y1 <= y0:
+        y1 = y0 + 1
+    if u1 <= u0:
+        u1 = u0 + 1
+    for y in range(y0, y1):
+        for u in range(u0, u1):
+            d = depth_buf[y, u]
+            if d > max_d:
+                max_d = d
+    return <int>max_d
+
+
+cdef int _route_next_required_idx(int start_idx):
+    """Return index of next required DOOR or EXIT waypoint at or after start_idx."""
+    cdef int n = len(_route_waypoints)
+    cdef int i
+    for i in range(start_idx, n):
+        if _route_waypoints[i][2] != ROUTE_WP_MOVE:
+            return i
+    return n - 1
+
+
+cdef list _route_steer_to_point(double px, double py, double angle_deg, double tx, double ty, bint run_speed):
+    """Steer smoothly toward world (tx, ty) with optional SPEED held."""
+    cdef double desired_deg = atan2(ty - py, tx - px) * (180.0 / M_PI)
+    cdef double err_deg = _wrap_angle_deg(desired_deg - angle_deg)
+    cdef int fwd = 0
+    cdef int turn_l = 0
+    cdef int turn_r = 0
+    cdef int spd = 1 if run_speed else 0
+
+    if fabs(err_deg) <= 8.0:
+        fwd = 1
+    elif fabs(err_deg) <= 50.0:
+        fwd = 1
+        if err_deg > 0.0:
+            turn_l = 1
+        else:
+            turn_r = 1
+    else:
+        fwd = 0
+        if err_deg > 0.0:
+            turn_l = 1
+        else:
+            turn_r = 1
+    return [fwd, 0, turn_l, turn_r, 0, 0, 0, 0, spd]
+
+
+cdef list _follow_grid_path(list path, double px, double py, double angle_deg, double lookahead_dist):
+    """Follow an A* grid path smoothly with SPEED held and lookahead."""
+    cdef int n_pts = len(path)
+    if n_pts == 0:
+        return [0, 0, 1, 0, 0, 0, 0, 0, 0]
+    cdef int best_i = 0, p_idx, p_gx, p_gy
+    cdef double min_d2 = 1e18, wx_i, wy_i, d2
+    for p_idx in range(n_pts):
+        p_gx, p_gy = path[p_idx]
+        wx_i = _map_origin_x + (<double>(p_gx - GRID_CENTER_VAL)) * CELL_SIZE_VAL
+        wy_i = _map_origin_y + (<double>(p_gy - GRID_CENTER_VAL)) * CELL_SIZE_VAL
+        d2 = (wx_i - px) * (wx_i - px) + (wy_i - py) * (wy_i - py)
+        if d2 < min_d2:
+            min_d2 = d2
+            best_i = p_idx
+
+    cdef double look_wx = _map_origin_x + (<double>(path[n_pts - 1][0] - GRID_CENTER_VAL)) * CELL_SIZE_VAL
+    cdef double look_wy = _map_origin_y + (<double>(path[n_pts - 1][1] - GRID_CENTER_VAL)) * CELL_SIZE_VAL
+    cdef double la2 = lookahead_dist * lookahead_dist
+    for p_idx in range(best_i, n_pts):
+        p_gx, p_gy = path[p_idx]
+        wx_i = _map_origin_x + (<double>(p_gx - GRID_CENTER_VAL)) * CELL_SIZE_VAL
+        wy_i = _map_origin_y + (<double>(p_gy - GRID_CENTER_VAL)) * CELL_SIZE_VAL
+        if (wx_i - px) * (wx_i - px) + (wy_i - py) * (wy_i - py) >= la2:
+            look_wx = wx_i
+            look_wy = wy_i
+            break
+    return _route_steer_to_point(px, py, angle_deg, look_wx, look_wy, True)
+
+
+cdef bint _route_plan_rejoin_path(int gx_p, int gy_p, double px, double py, int step):
+    """Plan an A* path from current grid cell back to the best route waypoint (never skipping a door)."""
+    global _route_rejoin_target_idx, _route_rejoin_path, _route_rejoin_plan_step
+    cdef int n_wps = len(_route_waypoints)
+    if _route_idx >= n_wps:
+        return False
+    cdef int cap_idx = _route_next_required_idx(_route_idx)
+    cdef list cands = []
+    cdef int i, wgx, wgy
+    cdef double wx, wy, d
+    cdef tuple near
+    for i in range(_route_idx, cap_idx + 1):
+        wx, wy = _route_waypoints[i][0], _route_waypoints[i][1]
+        d = sqrt((wx - px) * (wx - px) + (wy - py) * (wy - py))
+        # Slight preference for progressing forward if two waypoints are similarly close
+        cands.append((d - 2.0 * <double>(i - _route_idx), d, i, wx, wy))
+    cands.sort()
+
+    cdef list path
+    cdef double cost
+    for _, d, i, wx, wy in cands[:12]:
+        wgx = _world_to_grid_coord(wx, _map_origin_x)
+        wgy = _world_to_grid_coord(wy, _map_origin_y)
+        near = _find_nearest_passable(wgx, wgy, 2)
+        if near is None:
+            continue
+        path, cost = astar_path(gx_p, gy_p, near[0], near[1])
+        if cost >= 0.0 and path:
+            _route_rejoin_target_idx = i
+            _route_rejoin_path = path
+            _route_rejoin_plan_step = step
+            return True
+    return False
+
+
+cdef list _route_step(
+    const unsigned char[:, ::1] depth_buf,
+    double px,
+    double py,
+    double angle_deg,
+    double health,
+    double ammo,
+    int gx_p,
+    int gy_p,
+    int step,
+):
+    """Execute one step of --route mode: smooth lookahead following, doors, pickups, A* rejoin, stuck recovery."""
+    global _route_idx, _route_last_door_done, _route_need_rejoin, _route_rejoin_target_idx
+    global _route_rejoin_path, _route_rejoin_plan_step, _route_door_state, _route_door_timer
+    global _route_door_retries, _route_door_depth_before, _route_wp_stuck_count
+    global _route_last_stuck_wp, _route_failures
+    global _pos_hist_count, _pos_hist_head, _recovery_mode, _recovery_timer
+    global _recovery_turn_dir, _stuck_cooldown
+    global _has_goal, _goal_is_pickup, _goal_gx, _goal_gy, _pickup_target_id
+    global _pickup_target_is_health, _current_path, _last_plan_step
+
+    cdef int n_wps = len(_route_waypoints)
+    if n_wps == 0:
+        return [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if _route_idx >= n_wps:
+        _route_idx = n_wps - 1
+
+    # Update rolling position history for stuck detection
+    cdef int oldest_idx
+    cdef double disp = 999.0
+    if _pos_hist_count >= POS_HIST_LEN:
+        oldest_idx = _pos_hist_head
+        disp = sqrt(
+            (px - _pos_hist_x[oldest_idx]) * (px - _pos_hist_x[oldest_idx])
+            + (py - _pos_hist_y[oldest_idx]) * (py - _pos_hist_y[oldest_idx])
+        )
+    _pos_hist_x[_pos_hist_head] = px
+    _pos_hist_y[_pos_hist_head] = py
+    _pos_hist_head = (_pos_hist_head + 1) % POS_HIST_LEN
+    if _pos_hist_count < POS_HIST_LEN:
+        _pos_hist_count += 1
+    if _stuck_cooldown > 0:
+        _stuck_cooldown -= 1
+
+    # 1. Active backup recovery
+    if _recovery_mode == REC_BACKUP:
+        _recovery_timer -= 1
+        if _recovery_timer <= 0:
+            _recovery_mode = REC_NONE
+            _recovery_turn_dir = -_recovery_turn_dir
+            _stuck_cooldown = 20
+            _pos_hist_count = 0
+            _route_need_rejoin = True
+            _route_rejoin_path = []
+        return [
+            0, 1,
+            1 if _recovery_turn_dir > 0 else 0,
+            0 if _recovery_turn_dir > 0 else 1,
+            1 if _recovery_turn_dir > 0 else 0,
+            0 if _recovery_turn_dir > 0 else 1,
+            0, 0, 1,
+        ]
+
+    cdef double wp_x = _route_waypoints[_route_idx][0]
+    cdef double wp_y = _route_waypoints[_route_idx][1]
+    cdef int wp_type = _route_waypoints[_route_idx][2]
+    cdef double wp_ang = _route_waypoints[_route_idx][3]
+    cdef double err_deg, d_to_wp
+    cdef int d_now, turn_l, turn_r, use_btn
+    cdef double door_rad, fwd_proj, d_next
+
+    # 1b. If current waypoint is a DOOR and we already crossed past it (e.g. during combat), advance!
+    if wp_type == ROUTE_WP_DOOR and _route_idx + 1 < n_wps:
+        door_rad = wp_ang * (M_PI / 180.0)
+        fwd_proj = (px - wp_x) * cos(door_rad) + (py - wp_y) * sin(door_rad)
+        if fwd_proj > 48.0:
+            d_next = sqrt(
+                (_route_waypoints[_route_idx + 1][0] - px) * (_route_waypoints[_route_idx + 1][0] - px)
+                + (_route_waypoints[_route_idx + 1][1] - py) * (_route_waypoints[_route_idx + 1][1] - py)
+            )
+            if d_next < sqrt((wp_x - px) * (wp_x - px) + (wp_y - py) * (wp_y - py)) + 80.0:
+                _route_door_state = RDOOR_NONE
+                _route_door_retries = 0
+                _route_last_door_done = _route_idx
+                _route_idx += 1
+                _route_wp_stuck_count = 0
+                _route_need_rejoin = True
+                _route_rejoin_path = []
+                wp_x = _route_waypoints[_route_idx][0]
+                wp_y = _route_waypoints[_route_idx][1]
+                wp_type = _route_waypoints[_route_idx][2]
+                wp_ang = _route_waypoints[_route_idx][3]
+
+    # 2. Active door / exit USE state machine
+
+    if _route_door_state == RDOOR_FACE:
+        err_deg = _wrap_angle_deg(wp_ang - angle_deg)
+        _route_door_timer -= 1
+        if fabs(err_deg) <= 7.0 or _route_door_timer <= 0:
+            _route_door_depth_before = _measure_center_depth(depth_buf)
+            _route_door_state = RDOOR_USE
+            _route_door_timer = 2
+            return [0, 0, 0, 0, 0, 0, 0, 1, 0]
+        return [0, 0, 1 if err_deg > 0.0 else 0, 1 if err_deg < 0.0 else 0, 0, 0, 0, 0, 0]
+
+    elif _route_door_state == RDOOR_USE:
+        _route_door_timer -= 1
+        if _route_door_timer <= 0:
+            _route_door_state = RDOOR_WAIT
+            _route_door_timer = 26
+        return [0, 0, 0, 0, 0, 0, 0, 1, 0]
+
+    elif _route_door_state == RDOOR_WAIT:
+        _route_door_timer -= 1
+        d_now = _measure_center_depth(depth_buf)
+        # Wait at least 10 tics after USE so door rises clear of player height, then check if open
+        if _route_door_timer <= 16 and (d_now >= _route_door_depth_before + 6 or d_now >= 22):
+            _route_door_state = RDOOR_NONE
+            _route_door_retries = 0
+            _route_last_door_done = _route_idx
+            if _route_idx + 1 < n_wps:
+                _route_idx += 1
+            _route_wp_stuck_count = 0
+            _pos_hist_count = 0
+            _stuck_cooldown = 18
+            _route_need_rejoin = False
+            _route_rejoin_path = []
+            return [1, 0, 0, 0, 0, 0, 0, 0, 1]
+        if _route_door_timer <= 0:
+            _route_door_retries += 1
+            if _route_door_retries <= 3:
+                _route_door_state = RDOOR_NUDGE
+                _route_door_timer = 8
+                return [1, 0, 0, 0, 0, 0, 0, 0, 0]
+            else:
+                _route_failures.append({
+                    "step": step,
+                    "wp_idx": _route_idx,
+                    "x": round(wp_x, 1),
+                    "y": round(wp_y, 1),
+                    "action_type": wp_type,
+                    "reason": "door_failed_to_open",
+                })
+                _route_door_state = RDOOR_NONE
+                _route_door_retries = 0
+                _recovery_mode = REC_BACKUP
+                _recovery_timer = 14
+                return [0, 1, 1 if _recovery_turn_dir > 0 else 0, 0 if _recovery_turn_dir > 0 else 1, 0, 0, 0, 0, 1]
+        return [0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    elif _route_door_state == RDOOR_NUDGE:
+        _route_door_timer -= 1
+        err_deg = _wrap_angle_deg(wp_ang - angle_deg)
+        turn_l = 1 if err_deg > 6.0 else 0
+        turn_r = 1 if err_deg < -6.0 else 0
+        if _route_door_timer <= 0:
+            _route_door_state = RDOOR_FACE
+            _route_door_timer = 20
+        return [1, 0, turn_l, turn_r, 0, 0, 0, 0, 0]
+
+    elif _route_door_state == RDOOR_EXIT_FACE:
+        err_deg = _wrap_angle_deg(wp_ang - angle_deg)
+        _route_door_timer -= 1
+        if fabs(err_deg) <= 8.0 or _route_door_timer <= 0:
+            _route_door_state = RDOOR_EXIT_USE
+            _route_door_timer = 2
+            return [0, 0, 0, 0, 0, 0, 0, 1, 0]
+        return [0, 0, 1 if err_deg > 0.0 else 0, 1 if err_deg < 0.0 else 0, 0, 0, 0, 0, 0]
+
+    elif _route_door_state == RDOOR_EXIT_USE:
+        _route_door_timer -= 1
+        if _route_door_timer <= 0:
+            _route_door_state = RDOOR_EXIT_WAIT
+            _route_door_timer = 6
+        return [0, 0, 0, 0, 0, 0, 0, 1, 0]
+
+    elif _route_door_state == RDOOR_EXIT_WAIT:
+        _route_door_timer -= 1
+        if _route_door_timer <= 0:
+            _route_door_retries += 1
+            if _route_door_retries <= 4:
+                # Nudge slightly forward toward switch and retry USE
+                _route_door_state = RDOOR_EXIT_FACE
+                _route_door_timer = 10
+                return [1, 0, 0, 0, 0, 0, 0, 0, 0]
+            else:
+                _route_failures.append({
+                    "step": step,
+                    "wp_idx": _route_idx,
+                    "x": round(wp_x, 1),
+                    "y": round(wp_y, 1),
+                    "action_type": wp_type,
+                    "reason": "exit_switch_retry",
+                })
+                _route_door_retries = 0
+                _route_door_state = RDOOR_NONE
+                _recovery_mode = REC_BACKUP
+                _recovery_timer = 10
+                return [0, 1, 0, 0, 0, 0, 0, 0, 1]
+        return [0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    # 3. Stuck detection (triggers backup + A* replan + logs failure waypoint)
+    cdef int next_req = _route_next_required_idx(_route_idx)
+    if _stuck_cooldown <= 0 and _pos_hist_count >= POS_HIST_LEN and disp < 32.0:
+        if _goal_is_pickup:
+            if _pickup_target_is_health:
+                _seen_health_pickups.pop(_pickup_target_id, None)
+            else:
+                _seen_ammo_pickups.pop(_pickup_target_id, None)
+            _goal_is_pickup = False
+            _has_goal = False
+            _current_path = []
+            _route_need_rejoin = True
+        else:
+            # If we stalled right next to a door/exit, trigger door/exit USE instead of backing up
+            d_to_wp = sqrt((wp_x - px) * (wp_x - px) + (wp_y - py) * (wp_y - py))
+            if wp_type == ROUTE_WP_DOOR and d_to_wp <= 64.0:
+                _route_door_state = RDOOR_FACE
+                _route_door_timer = 25
+                _route_door_retries = 0
+                _pos_hist_count = 0
+                return [0, 0, 0, 0, 0, 0, 0, 0, 0]
+            elif wp_type == ROUTE_WP_EXIT and d_to_wp <= 64.0:
+                _route_door_state = RDOOR_EXIT_FACE
+                _route_door_timer = 25
+                _route_door_retries = 0
+                _pos_hist_count = 0
+                return [0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+            _route_failures.append({
+                "step": step,
+                "wp_idx": _route_idx,
+                "x": round(wp_x, 1),
+                "y": round(wp_y, 1),
+                "action_type": wp_type,
+                "reason": "stuck",
+            })
+            if _route_last_stuck_wp == _route_idx:
+                _route_wp_stuck_count += 1
+            else:
+                _route_last_stuck_wp = _route_idx
+                _route_wp_stuck_count = 1
+            # Never skip a required door/exit; only skip a normal move waypoint after repeated stalls
+            if _route_wp_stuck_count >= 2 and wp_type == ROUTE_WP_MOVE and _route_idx + 1 <= next_req:
+                _route_idx += 1
+                _route_wp_stuck_count = 0
+
+        _recovery_mode = REC_BACKUP
+        _recovery_timer = 14
+        _route_need_rejoin = True
+        _route_rejoin_path = []
+        return [0, 1, 1 if _recovery_turn_dir > 0 else 0, 0 if _recovery_turn_dir > 0 else 1, 0, 0, 0, 0, 1]
+
+    # 4. Low health / ammo pickup detour (resumes route via A* afterward)
+    cdef bint need_health = (health < 55.0)
+    cdef bint need_ammo = (ammo < 15.0)
+    cdef tuple pick_res = None
+    cdef double goal_wx, goal_wy, dist_to_goal
+    if (need_health or need_ammo) and not _goal_is_pickup and (step - _last_plan_step >= 8):
+        if need_health:
+            pick_res = _select_pickup_goal(gx_p, gy_p, True)
+            if pick_res is not None:
+                _has_goal = True
+                _goal_is_pickup = True
+                _goal_gx = pick_res[0]
+                _goal_gy = pick_res[1]
+                _pickup_target_id = pick_res[2]
+                _pickup_target_is_health = True
+                _current_path = pick_res[3]
+                _last_plan_step = step
+                _route_need_rejoin = True
+        if pick_res is None and need_ammo:
+            pick_res = _select_pickup_goal(gx_p, gy_p, False)
+            if pick_res is not None:
+                _has_goal = True
+                _goal_is_pickup = True
+                _goal_gx = pick_res[0]
+                _goal_gy = pick_res[1]
+                _pickup_target_id = pick_res[2]
+                _pickup_target_is_health = False
+                _current_path = pick_res[3]
+                _last_plan_step = step
+                _route_need_rejoin = True
+
+    if _goal_is_pickup:
+        goal_wx = _map_origin_x + (<double>(_goal_gx - GRID_CENTER_VAL)) * CELL_SIZE_VAL
+        goal_wy = _map_origin_y + (<double>(_goal_gy - GRID_CENTER_VAL)) * CELL_SIZE_VAL
+        dist_to_goal = sqrt((goal_wx - px) * (goal_wx - px) + (goal_wy - py) * (goal_wy - py))
+        if (
+            dist_to_goal <= 28.0
+            or (_pickup_target_is_health and (_pickup_target_id not in _seen_health_pickups or health >= 75.0))
+            or ((not _pickup_target_is_health) and (_pickup_target_id not in _seen_ammo_pickups or ammo >= 35.0))
+        ):
+            if dist_to_goal <= 28.0:
+                if _pickup_target_is_health:
+                    _seen_health_pickups.pop(_pickup_target_id, None)
+                else:
+                    _seen_ammo_pickups.pop(_pickup_target_id, None)
+            _goal_is_pickup = False
+            _has_goal = False
+            _current_path = []
+            _route_need_rejoin = True
+            _route_rejoin_path = []
+        else:
+            if not _current_path or (step - _last_plan_step >= 10):
+                _last_plan_step = step
+                _current_path, dist_to_goal = astar_path(gx_p, gy_p, _goal_gx, _goal_gy)
+                if dist_to_goal < 0.0:
+                    _goal_is_pickup = False
+                    _has_goal = False
+                    _current_path = []
+                    _route_need_rejoin = True
+            if _goal_is_pickup and _current_path:
+                return _follow_grid_path(_current_path, px, py, angle_deg, 48.0)
+
+    # 5. A* rejoin to route after combat, pickup detour, backup, or large drift
+    cdef double d_cur = sqrt((wp_x - px) * (wp_x - px) + (wp_y - py) * (wp_y - py))
+    cdef double rtx, rty, d_rt, ldx, ldy, ld_ang, ld_proj
+    if not _route_need_rejoin and d_cur > 160.0:
+        _route_need_rejoin = True
+        _route_rejoin_path = []
+
+    # If we were pushed back to the near side of the last door (e.g. during combat) and it may have closed,
+    # step back to that door so we re-open it instead of slamming into the closed door!
+    if _route_need_rejoin and _route_last_door_done >= 0 and _route_idx > _route_last_door_done:
+        ldx = _route_waypoints[_route_last_door_done][0]
+        ldy = _route_waypoints[_route_last_door_done][1]
+        ld_ang = _route_waypoints[_route_last_door_done][3] * (M_PI / 180.0)
+        ld_proj = (px - ldx) * cos(ld_ang) + (py - ldy) * sin(ld_ang)
+        if ld_proj < -16.0 and sqrt((px - ldx) * (px - ldx) + (py - ldy) * (py - ldy)) < 220.0:
+            _route_idx = _route_last_door_done
+            _route_door_state = RDOOR_NONE
+            _route_rejoin_path = []
+            wp_x = ldx
+            wp_y = ldy
+            wp_type = _route_waypoints[_route_idx][2]
+            wp_ang = _route_waypoints[_route_idx][3]
+            d_cur = sqrt((wp_x - px) * (wp_x - px) + (wp_y - py) * (wp_y - py))
+
+    if _route_need_rejoin:
+        if not _route_rejoin_path or (step - _route_rejoin_plan_step >= 12):
+            _route_plan_rejoin_path(gx_p, gy_p, px, py, step)
+        if _route_rejoin_path and _route_rejoin_target_idx >= _route_idx:
+            rtx, rty = _route_waypoints[_route_rejoin_target_idx][0], _route_waypoints[_route_rejoin_target_idx][1]
+            d_rt = sqrt((rtx - px) * (rtx - px) + (rty - py) * (rty - py))
+            if d_rt <= 42.0:
+                _route_idx = _route_rejoin_target_idx
+                _route_need_rejoin = False
+                _route_rejoin_path = []
+                _current_path = []
+            else:
+                _current_path = _route_rejoin_path
+                return _follow_grid_path(_route_rejoin_path, px, py, angle_deg, 48.0)
+        else:
+            # Target not yet mapped in occupancy grid; steer directly toward current waypoint
+            if d_cur <= 64.0:
+                _route_need_rejoin = False
+            _current_path = []
+
+    # 6. Advance passed normal waypoints (never skipping DOOR or EXIT waypoints)
+    while _route_idx < n_wps - 1 and _route_waypoints[_route_idx][2] == ROUTE_WP_MOVE:
+        wp_x = _route_waypoints[_route_idx][0]
+        wp_y = _route_waypoints[_route_idx][1]
+        if sqrt((wp_x - px) * (wp_x - px) + (wp_y - py) * (wp_y - py)) <= 40.0:
+            _route_idx += 1
+        else:
+            break
+
+    wp_x = _route_waypoints[_route_idx][0]
+    wp_y = _route_waypoints[_route_idx][1]
+    wp_type = _route_waypoints[_route_idx][2]
+    d_to_wp = sqrt((wp_x - px) * (wp_x - px) + (wp_y - py) * (wp_y - py))
+
+    # 7. Trigger door or exit switch interaction when within approach range
+    if wp_type == ROUTE_WP_DOOR and d_to_wp <= 32.0:
+        _route_door_state = RDOOR_FACE
+        _route_door_timer = 25
+        _route_door_retries = 0
+        _pos_hist_count = 0
+        return [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    elif wp_type == ROUTE_WP_EXIT and d_to_wp <= 32.0:
+        _route_door_state = RDOOR_EXIT_FACE
+        _route_door_timer = 25
+        _route_door_retries = 0
+        _pos_hist_count = 0
+        return [0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    # 8. Lookahead point along route (never looking past next required door/exit)
+    cdef double look_x = wp_x
+    cdef double look_y = wp_y
+    cdef int look_limit = _route_next_required_idx(_route_idx)
+    cdef int i
+    cdef double wx_k, wy_k
+    for i in range(_route_idx, look_limit + 1):
+        wx_k = _route_waypoints[i][0]
+        wy_k = _route_waypoints[i][1]
+        look_x = wx_k
+        look_y = wy_k
+        if sqrt((wx_k - px) * (wx_k - px) + (wy_k - py) * (wy_k - py)) >= 64.0:
+            break
+
+    # Update debug goal for --save-map visualization
+    _has_goal = True
+    _goal_gx = _world_to_grid_coord(wp_x, _map_origin_x)
+    _goal_gy = _world_to_grid_coord(wp_y, _map_origin_y)
+    _goal_is_door = (wp_type == ROUTE_WP_DOOR)
+    _goal_is_exit = (wp_type == ROUTE_WP_EXIT)
+
+    return _route_steer_to_point(px, py, angle_deg, look_x, look_y, True)
+
+
 cpdef list decide_action(
     cnp.ndarray[cnp.uint8_t, ndim=3] screen_buf,
     cnp.ndarray[cnp.uint8_t, ndim=2] depth_buf,
@@ -1189,6 +1819,7 @@ cpdef list decide_action(
     global _recovery_turn_dir, _stuck_cooldown, _use_tried_for_stuck
     global _last_killcount, _combat_target_id, _combat_strafe_dir, _combat_strafe_timer
     global _pickup_target_id, _pickup_target_is_health, _exit_check_step, _current_step_num
+    global _route_need_rejoin, _route_door_state
 
     if screen_buf is None or depth_buf is None or labels_buf is None or game_vars is None:
         raise ValueError("screen_buf, depth_buf, labels_buf, and game_vars must not be None")
@@ -1314,7 +1945,13 @@ cpdef list decide_action(
         # Pause exploration watchdog & stuck detector so we cleanly resume old goal
         _goal_progress_step += 1
         _pos_hist_count = 0
+        if _route_mode:
+            _route_need_rejoin = True
+            _route_door_state = RDOOR_NONE
         return [fwd, back, turn_l, turn_r, strafe_l, strafe_r, attack, 0, 1]
+
+    if _route_mode:
+        return _route_step(depth_buf, px, py, angle_deg, health, ammo, gx_p, gy_p, step)
 
     # Update rolling position history for stuck detection
     cdef int oldest_idx
@@ -1438,13 +2075,17 @@ cpdef list decide_action(
             return [0, 0, 0, 0, 0, 0, 0, 1, 0]
         else:
             _use_tried_for_stuck = False
-            # Temporarily block unvisited cells immediately ahead along path (e.g. impassable window sills)
+            # Permanently block unvisited eye-level-open cells ahead along path (impassable window sills)
+            # and permanently blacklist frontiers only reachable through those windows.
             if _current_path:
                 for p_idx in range(len(_current_path)):
                     p_gx, p_gy = _current_path[p_idx]
                     if (p_gx - gx_p) * (p_gx - gx_p) + (p_gy - gy_p) * (p_gy - gy_p) <= 9:
                         if not (p_gx == gx_p and p_gy == gy_p) and _visited_grid_view[p_gy, p_gx] == 0:
-                            _temp_block_until_view[p_gy, p_gx] = step + 600
+                            if not _goal_is_door and (_nav_grid_view[p_gy, p_gx] == NAV_FREE_VAL or _nav_grid_view[p_gy, p_gx] == NAV_INFLATED_VAL):
+                                _perm_block_view[p_gy, p_gx] = 1
+                            else:
+                                _temp_block_until_view[p_gy, p_gx] = step + 600
             if _has_goal:
                 if _goal_is_door:
                     _mark_door_tried(_door_face_gx, _door_face_gy, 4, step + 600)
@@ -1454,7 +2095,7 @@ cpdef list decide_action(
                     else:
                         _seen_ammo_pickups.pop(_pickup_target_id, None)
                 elif not _goal_is_exit:
-                    _blacklist_area(_goal_gx, _goal_gy, 5, step + 500)
+                    _perm_blacklist_area(_goal_gx, _goal_gy, 5)
                 _has_goal = False
                 _goal_is_door = False
                 _goal_is_pickup = False
@@ -1543,7 +2184,14 @@ cpdef list decide_action(
                 else:
                     _seen_ammo_pickups.pop(_pickup_target_id, None)
             elif not _goal_is_exit:
-                _blacklist_area(_goal_gx, _goal_gy, 3, step + 500)
+                if _current_path:
+                    for p_idx in range(len(_current_path)):
+                        p_gx, p_gy = _current_path[p_idx]
+                        if (p_gx - gx_p) * (p_gx - gx_p) + (p_gy - gy_p) * (p_gy - gy_p) <= 9:
+                            if not (p_gx == gx_p and p_gy == gy_p) and _visited_grid_view[p_gy, p_gx] == 0:
+                                if _nav_grid_view[p_gy, p_gx] == NAV_FREE_VAL or _nav_grid_view[p_gy, p_gx] == NAV_INFLATED_VAL:
+                                    _perm_block_view[p_gy, p_gx] = 1
+                _perm_blacklist_area(_goal_gx, _goal_gy, 5)
             _has_goal = False
             _goal_is_door = False
             _goal_is_pickup = False
@@ -1602,7 +2250,7 @@ cpdef list decide_action(
             if dist_to_goal <= 28.0:
                 _has_goal = False
                 need_replan = True
-            elif _blacklist_until_view[_goal_gy, _goal_gx] > step:
+            elif _perm_blacklist_view[_goal_gy, _goal_gx] != 0 or _blacklist_until_view[_goal_gy, _goal_gx] > step:
                 _has_goal = False
                 need_replan = True
             elif not _is_passable(_goal_gx, _goal_gy):
@@ -1658,7 +2306,7 @@ cpdef list decide_action(
         if not _has_goal:
             cand_list = []
             for cgx, cgy, csize in clusters:
-                if _blacklist_until_view[cgy, cgx] > step:
+                if _perm_blacklist_view[cgy, cgx] != 0 or _blacklist_until_view[cgy, cgx] > step:
                     continue
                 cand_list.append((_octile_h(gx_p, gy_p, cgx, cgy), cgx, cgy, csize))
             cand_list.sort()
