@@ -138,6 +138,39 @@ cdef int _active_max_gx = GRID_CENTER_VAL
 cdef int _active_min_gy = GRID_CENTER_VAL
 cdef int _active_max_gy = GRID_CENTER_VAL
 
+# Pre-allocated reusable 1D ray-projection working buffers (zero per-tic allocation for w <= 1024)
+DEF PROJ_BUF_CAP = 1024
+cdef cnp.ndarray _work_dyn_mask_arr = np.zeros(256, dtype=np.uint8)
+cdef cnp.ndarray _work_wx_arr = np.empty(PROJ_BUF_CAP, dtype=np.float64)
+cdef cnp.ndarray _work_wy_arr = np.empty(PROJ_BUF_CAP, dtype=np.float64)
+cdef cnp.ndarray _work_hit_arr = np.empty(PROJ_BUF_CAP, dtype=np.uint8)
+cdef cnp.ndarray _work_valid_arr = np.empty(PROJ_BUF_CAP, dtype=np.uint8)
+cdef unsigned char[::1] _work_dyn_mask_view = _work_dyn_mask_arr
+cdef double[::1] _work_wx_view = _work_wx_arr
+cdef double[::1] _work_wy_view = _work_wy_arr
+cdef unsigned char[::1] _work_hit_view = _work_hit_arr
+cdef unsigned char[::1] _work_valid_view = _work_valid_arr
+
+
+cdef inline void _expand_active_bounds(int gx, int gy) noexcept nogil:
+    global _active_min_gx, _active_max_gx, _active_min_gy, _active_max_gy
+    if gx < 0:
+        gx = 0
+    elif gx >= GRID_SIZE_VAL:
+        gx = GRID_SIZE_VAL - 1
+    if gy < 0:
+        gy = 0
+    elif gy >= GRID_SIZE_VAL:
+        gy = GRID_SIZE_VAL - 1
+    if gx < _active_min_gx:
+        _active_min_gx = gx
+    if gx > _active_max_gx:
+        _active_max_gx = gx
+    if gy < _active_min_gy:
+        _active_min_gy = gy
+    if gy > _active_max_gy:
+        _active_max_gy = gy
+
 # Pre-allocated Cython buffers for frontier detection, clustering, and binary-heap A*
 cdef cnp.ndarray _frontier_mask_arr = np.zeros((GRID_SIZE_VAL, GRID_SIZE_VAL), dtype=np.uint8)
 cdef cnp.ndarray _cluster_vis_arr = np.zeros((GRID_SIZE_VAL, GRID_SIZE_VAL), dtype=np.uint8)
@@ -263,46 +296,26 @@ cpdef cnp.ndarray[cnp.uint8_t, ndim=1] build_dynamic_label_mask(object labels):
     return mask
 
 
-cpdef dict project_depth_to_world(
+cdef void _project_depth_c(
     const unsigned char[:, ::1] depth_buf,
     const unsigned char[:, ::1] labels_buf,
     double player_x,
     double player_y,
     double angle_deg,
-    const unsigned char[::1] dynamic_label_mask=None,
-    double depth_scale=DEPTH_SCALE_DEFAULT,
-    double fov_deg=FOV_X_DEG_DEFAULT,
-    double slice_top_frac=HORIZON_TOP_FRAC_DEFAULT,
-    double slice_bot_frac=HORIZON_BOT_FRAC_DEFAULT,
-):
-    """Project a horizon slice of depth_buf into Doom world coordinates (X_w, Y_w).
-
-    Filters out dynamic actor pixels via labels_buf and dynamic_label_mask, takes
-    the per-column maximum valid static depth below wall_sat (63 at w<=160, 127 at
-    w<=320, 255 at w>=640) so ascending stair risers clear cleanly, treats saturated
-    wall readings as max-range free rays, and back-projects through the calibrated
-    pinhole model z_c = (max_d + DEPTH_OFFSET) * DEPTH_SCALE into Doom world space.
-
-    Returns a dict with:
-      - world_x: float64[W] world X hit (or max-range endpoint when is_wall_hit == 0)
-      - world_y: float64[W] world Y hit (or max-range endpoint when is_wall_hit == 0)
-      - is_wall_hit: uint8[W] (1 = valid wall hit, 0 = non-wall / max-range or invalid)
-      - is_valid_ray: uint8[W] (1 = valid hit or genuine max-range ray, 0 = invalid/occluded)
-      - player_x: float
-      - player_y: float
-      - angle_deg: float
-    """
+    const unsigned char[::1] dynamic_label_mask,
+    bint has_mask,
+    double depth_scale,
+    double fov_deg,
+    double slice_top_frac,
+    double slice_bot_frac,
+    double[::1] world_x,
+    double[::1] world_y,
+    unsigned char[::1] is_hit,
+    unsigned char[::1] is_valid,
+) noexcept nogil:
+    """Zero-allocation nogil pinhole horizon projection into caller-provided 1D buffers."""
     cdef int h = depth_buf.shape[0]
     cdef int w = depth_buf.shape[1]
-    if h <= 0 or w <= 0:
-        raise ValueError("depth_buf must have positive dimensions")
-    if labels_buf.shape[0] != h or labels_buf.shape[1] != w:
-        raise ValueError("labels_buf shape must match depth_buf")
-
-    cdef bint has_mask = dynamic_label_mask is not None
-    if has_mask and dynamic_label_mask.shape[0] < 256:
-        raise ValueError("dynamic_label_mask must have length >= 256")
-
     cdef int y_start = <int>(slice_top_frac * h)
     cdef int y_end = <int>(slice_bot_frac * h)
     if y_start < 0:
@@ -312,22 +325,11 @@ cpdef dict project_depth_to_world(
     if y_end <= y_start:
         y_end = y_start + 1 if y_start + 1 <= h else h
 
-    cdef cnp.ndarray[cnp.float64_t, ndim=1] world_x_arr = np.empty(w, dtype=np.float64)
-    cdef cnp.ndarray[cnp.float64_t, ndim=1] world_y_arr = np.empty(w, dtype=np.float64)
-    cdef cnp.ndarray[cnp.uint8_t, ndim=1] is_hit_arr = np.empty(w, dtype=np.uint8)
-    cdef cnp.ndarray[cnp.uint8_t, ndim=1] is_valid_arr = np.empty(w, dtype=np.uint8)
-
-    cdef double[::1] world_x = world_x_arr
-    cdef double[::1] world_y = world_y_arr
-    cdef unsigned char[::1] is_hit = is_hit_arr
-    cdef unsigned char[::1] is_valid = is_valid_arr
-
     cdef double theta = angle_deg * (M_PI / 180.0)
     cdef double fwd_x = cos(theta)
     cdef double fwd_y = sin(theta)
     cdef double right_x = sin(theta)
     cdef double right_y = -cos(theta)
-
     cdef double half_w = 0.5 * w
     cdef double tan_half_fov = tan(0.5 * fov_deg * (M_PI / 180.0))
     # ViZDoom software renderer saturates wall depth at 63 (w<=160), 127 (w<=320), 255 (w>=640)
@@ -375,6 +377,76 @@ cpdef dict project_depth_to_world(
         x_c = z_c * x_ndc * tan_half_fov
         world_x[u] = player_x + z_c * fwd_x + x_c * right_x
         world_y[u] = player_y + z_c * fwd_y + x_c * right_y
+
+
+cpdef dict project_depth_to_world(
+    const unsigned char[:, ::1] depth_buf,
+    const unsigned char[:, ::1] labels_buf,
+    double player_x,
+    double player_y,
+    double angle_deg,
+    const unsigned char[::1] dynamic_label_mask=None,
+    double depth_scale=DEPTH_SCALE_DEFAULT,
+    double fov_deg=FOV_X_DEG_DEFAULT,
+    double slice_top_frac=HORIZON_TOP_FRAC_DEFAULT,
+    double slice_bot_frac=HORIZON_BOT_FRAC_DEFAULT,
+):
+    """Project a horizon slice of depth_buf into Doom world coordinates (X_w, Y_w).
+
+    Filters out dynamic actor pixels via labels_buf and dynamic_label_mask, takes
+    the per-column maximum valid static depth below wall_sat (63 at w<=160, 127 at
+    w<=320, 255 at w>=640) so ascending stair risers clear cleanly, treats saturated
+    wall readings as max-range free rays, and back-projects through the calibrated
+    pinhole model z_c = (max_d + DEPTH_OFFSET) * DEPTH_SCALE into Doom world space.
+
+    Returns a dict with:
+      - world_x: float64[W] world X hit (or max-range endpoint when is_wall_hit == 0)
+      - world_y: float64[W] world Y hit (or max-range endpoint when is_wall_hit == 0)
+      - is_wall_hit: uint8[W] (1 = valid wall hit, 0 = non-wall / max-range or invalid)
+      - is_valid_ray: uint8[W] (1 = valid hit or genuine max-range ray, 0 = invalid/occluded)
+      - player_x: float
+      - player_y: float
+      - angle_deg: float
+    """
+    cdef int h = depth_buf.shape[0]
+    cdef int w = depth_buf.shape[1]
+    if h <= 0 or w <= 0:
+        raise ValueError("depth_buf must have positive dimensions")
+    if labels_buf.shape[0] != h or labels_buf.shape[1] != w:
+        raise ValueError("labels_buf shape must match depth_buf")
+
+    cdef bint has_mask = dynamic_label_mask is not None
+    if has_mask and dynamic_label_mask.shape[0] < 256:
+        raise ValueError("dynamic_label_mask must have length >= 256")
+
+    cdef cnp.ndarray[cnp.float64_t, ndim=1] world_x_arr = np.empty(w, dtype=np.float64)
+    cdef cnp.ndarray[cnp.float64_t, ndim=1] world_y_arr = np.empty(w, dtype=np.float64)
+    cdef cnp.ndarray[cnp.uint8_t, ndim=1] is_hit_arr = np.empty(w, dtype=np.uint8)
+    cdef cnp.ndarray[cnp.uint8_t, ndim=1] is_valid_arr = np.empty(w, dtype=np.uint8)
+    cdef double[::1] world_x_v = world_x_arr
+    cdef double[::1] world_y_v = world_y_arr
+    cdef unsigned char[::1] is_hit_v = is_hit_arr
+    cdef unsigned char[::1] is_valid_v = is_valid_arr
+    cdef const unsigned char[::1] mask_in = dynamic_label_mask if has_mask else _work_dyn_mask_view
+
+    with nogil:
+        _project_depth_c(
+            depth_buf,
+            labels_buf,
+            player_x,
+            player_y,
+            angle_deg,
+            mask_in,
+            has_mask,
+            depth_scale,
+            fov_deg,
+            slice_top_frac,
+            slice_bot_frac,
+            world_x_v,
+            world_y_v,
+            is_hit_v,
+            is_valid_v,
+        )
 
     return {
         "world_x": world_x_arr,
@@ -447,6 +519,7 @@ cdef void bresenham_ray(
                     if val > LOG_ODDS_MAX_VAL:
                         val = LOG_ODDS_MAX_VAL
                     grid[cy, cx] = <signed char>val
+                    _expand_active_bounds(cx, cy)
             break
 
         if 0 <= cx < GRID_SIZE_VAL and 0 <= cy < GRID_SIZE_VAL:
@@ -456,6 +529,7 @@ cdef void bresenham_ray(
                 if val < LOG_ODDS_MIN_VAL:
                     val = LOG_ODDS_MIN_VAL
                 grid[cy, cx] = <signed char>val
+                _expand_active_bounds(cx, cy)
 
         e2 = 2 * err
         if e2 >= dy:
@@ -639,14 +713,18 @@ cpdef void clear_exit_goal():
 
 
 cdef void _rebuild_nav_grid_c() noexcept nogil:
-    """In-place C rebuild of _nav_grid_view from _log_odds_view without allocating a Python copy."""
+    """In-place C rebuild of _nav_grid_view restricted to the active explored bounding box (+/-2 margin)."""
     cdef int y, x, ny, nx
     cdef int y_lo, y_hi, x_lo, x_hi
+    cdef int ay0 = _active_min_gy - 2 if _active_min_gy - 2 > 0 else 0
+    cdef int ay1 = _active_max_gy + 2 if _active_max_gy + 2 < GRID_SIZE_VAL else GRID_SIZE_VAL - 1
+    cdef int ax0 = _active_min_gx - 2 if _active_min_gx - 2 > 0 else 0
+    cdef int ax1 = _active_max_gx + 2 if _active_max_gx + 2 < GRID_SIZE_VAL else GRID_SIZE_VAL - 1
     cdef signed char lo_val
 
     # Pass 1: base classification with visited-cell traversability safeguard
-    for y in range(GRID_SIZE_VAL):
-        for x in range(GRID_SIZE_VAL):
+    for y in range(ay0, ay1 + 1):
+        for x in range(ax0, ax1 + 1):
             lo_val = _log_odds_view[y, x]
             if lo_val <= NAV_THRES_FREE:
                 _nav_grid_view[y, x] = NAV_FREE_VAL
@@ -662,8 +740,8 @@ cdef void _rebuild_nav_grid_c() noexcept nogil:
                     _nav_grid_view[y, x] = NAV_UNKNOWN_VAL
 
     # Pass 2: 1-cell C-space inflation around unvisited raw occupied cells (only inflate FREE cells, never UNKNOWN!)
-    for y in range(GRID_SIZE_VAL):
-        for x in range(GRID_SIZE_VAL):
+    for y in range(ay0, ay1 + 1):
+        for x in range(ax0, ax1 + 1):
             if _nav_grid_view[y, x] == NAV_OCCUPIED_VAL:
                 y_lo = y - 1 if y > 0 else 0
                 y_hi = y + 1 if y + 1 < GRID_SIZE_VAL else GRID_SIZE_VAL - 1
@@ -703,17 +781,22 @@ cpdef cnp.ndarray[cnp.int8_t, ndim=2] get_log_odds_grid():
 
 
 cpdef dict get_occupancy_stats():
-    """Return cell counts from nav_grid plus visited cells and raw-occ conflict count (without override)."""
+    """Return exact cell counts from nav_grid (bounded scan over active region + arithmetic unknown)."""
     cdef int y, x
+    cdef int ay0 = _active_min_gy - 2 if _active_min_gy - 2 > 0 else 0
+    cdef int ay1 = _active_max_gy + 2 if _active_max_gy + 2 < GRID_SIZE_VAL else GRID_SIZE_VAL - 1
+    cdef int ax0 = _active_min_gx - 2 if _active_min_gx - 2 > 0 else 0
+    cdef int ax1 = _active_max_gx + 2 if _active_max_gx + 2 < GRID_SIZE_VAL else GRID_SIZE_VAL - 1
+    cdef int scanned = (ay1 - ay0 + 1) * (ax1 - ax0 + 1)
     cdef int free_cnt = 0
     cdef int raw_occ_cnt = 0
     cdef int inf_cnt = 0
-    cdef int unk_cnt = 0
+    cdef int unk_cnt = GRID_CELLS_VAL - scanned
     cdef int visited_cnt = 0
     cdef int conflict_cnt = 0
     cdef unsigned char v
-    for y in range(GRID_SIZE_VAL):
-        for x in range(GRID_SIZE_VAL):
+    for y in range(ay0, ay1 + 1):
+        for x in range(ax0, ax1 + 1):
             v = _nav_grid_view[y, x]
             if v == NAV_FREE_VAL:
                 free_cnt += 1
@@ -903,21 +986,42 @@ cpdef dict update_occupancy_map(
             if lname in WEAPON_PICKUP_NAMES:
                 _seen_weapon_pickups[oid] = (ox, oy, lname)
 
-    cdef cnp.ndarray[cnp.uint8_t, ndim=1] dyn_mask = build_dynamic_label_mask(labels_meta)
-    cdef dict proj = project_depth_to_world(
-        depth_buf,
-        labels_buf,
-        px,
-        py,
-        angle_deg,
-        dyn_mask,
-    )
+    cdef int w_in = depth_buf.shape[1]
+    cdef int i, lval
+    cdef double[::1] wx_view
+    cdef double[::1] wy_view
+    cdef unsigned char[::1] hit_view
+    cdef unsigned char[::1] valid_view
+    cdef bint use_work = (w_in <= PROJ_BUF_CAP)
+    cdef cnp.ndarray[cnp.float64_t, ndim=1] out_wx_arr
+    cdef cnp.ndarray[cnp.float64_t, ndim=1] out_wy_arr
+    cdef cnp.ndarray[cnp.uint8_t, ndim=1] out_hit_arr
+    cdef cnp.ndarray[cnp.uint8_t, ndim=1] out_valid_arr
 
-    cdef double[::1] wx_view = proj["world_x"]
-    cdef double[::1] wy_view = proj["world_y"]
-    cdef unsigned char[::1] hit_view = proj["is_wall_hit"]
-    cdef unsigned char[::1] valid_view = proj["is_valid_ray"]
-    cdef int n_rays = wx_view.shape[0]
+    # Reuse module-level 256-entry dynamic label lookup mask (zero per-tic allocation)
+    for i in range(256):
+        _work_dyn_mask_view[i] = 0
+    if labels_meta is not None:
+        for lbl in _latest_labels:
+            lval = <int>lbl.value
+            if 0 <= lval < 256:
+                _work_dyn_mask_view[lval] = 1
+
+    if use_work:
+        wx_view = _work_wx_view
+        wy_view = _work_wy_view
+        hit_view = _work_hit_view
+        valid_view = _work_valid_view
+    else:
+        out_wx_arr = np.empty(w_in, dtype=np.float64)
+        out_wy_arr = np.empty(w_in, dtype=np.float64)
+        out_hit_arr = np.empty(w_in, dtype=np.uint8)
+        out_valid_arr = np.empty(w_in, dtype=np.uint8)
+        wx_view = out_wx_arr
+        wy_view = out_wy_arr
+        hit_view = out_hit_arr
+        valid_view = out_valid_arr
+
     cdef int gx_p = _world_to_grid_coord(px, _map_origin_x)
     cdef int gy_p = _world_to_grid_coord(py, _map_origin_y)
     cdef int u, gx_h, gy_h
@@ -926,6 +1030,7 @@ cpdef dict update_occupancy_map(
 
     if 0 <= gx_p < GRID_SIZE_VAL and 0 <= gy_p < GRID_SIZE_VAL:
         _visited_grid_view[gy_p, gx_p] = 1
+        _expand_active_bounds(gx_p, gy_p)
 
     _update_tick += 1
     if _update_tick == 0:
@@ -935,7 +1040,24 @@ cpdef dict update_occupancy_map(
     tick = _update_tick
 
     with nogil:
-        for u in range(n_rays):
+        _project_depth_c(
+            depth_buf,
+            labels_buf,
+            px,
+            py,
+            angle_deg,
+            _work_dyn_mask_view,
+            True,
+            DEPTH_SCALE_DEFAULT,
+            FOV_X_DEG_DEFAULT,
+            HORIZON_TOP_FRAC_DEFAULT,
+            HORIZON_BOT_FRAC_DEFAULT,
+            wx_view,
+            wy_view,
+            hit_view,
+            valid_view,
+        )
+        for u in range(w_in):
             if valid_view[u] == 0:
                 continue
             gx_h = _world_to_grid_coord(wx_view[u], _map_origin_x)
@@ -954,8 +1076,8 @@ cpdef dict update_occupancy_map(
             )
         _rebuild_nav_grid_c()
     if not _route_mode:
-        _mark_window_sills_explore(depth_buf, labels_buf, px, py, angle_deg, dyn_mask)
-    return proj
+        _mark_window_sills_explore(depth_buf, labels_buf, px, py, angle_deg, _work_dyn_mask_view)
+    return {}
 
 
 cdef inline bint _is_passable(int x, int y) noexcept nogil:
@@ -1166,17 +1288,21 @@ cpdef tuple detect_frontiers(int min_cluster_size=2):
     cdef bint is_front
     cdef double sum_x, sum_y, mean_x, mean_y, dist2, best_dist2
     cdef int best_x, best_y, csize
+    cdef int ay0 = _active_min_gy - 2 if _active_min_gy - 2 > 1 else 1
+    cdef int ay1 = _active_max_gy + 2 if _active_max_gy + 2 < GRID_SIZE_VAL - 1 else GRID_SIZE_VAL - 2
+    cdef int ax0 = _active_min_gx - 2 if _active_min_gx - 2 > 1 else 1
+    cdef int ax1 = _active_max_gx + 2 if _active_max_gx + 2 < GRID_SIZE_VAL - 1 else GRID_SIZE_VAL - 2
     cdef list all_frontiers = []
     cdef list raw_clusters = []
     cdef list filtered_clusters = []
 
     with nogil:
-        for y in range(GRID_SIZE_VAL):
-            for x in range(GRID_SIZE_VAL):
+        for y in range(ay0, ay1 + 1):
+            for x in range(ax0, ax1 + 1):
                 _frontier_mask_view[y, x] = 0
                 _cluster_vis_view[y, x] = 0
-        for y in range(1, GRID_SIZE_VAL - 1):
-            for x in range(1, GRID_SIZE_VAL - 1):
+        for y in range(ay0, ay1 + 1):
+            for x in range(ax0, ax1 + 1):
                 v = _nav_grid_view[y, x]
                 if v == NAV_FREE_VAL or v == NAV_INFLATED_VAL:
                     if (
@@ -1187,8 +1313,8 @@ cpdef tuple detect_frontiers(int min_cluster_size=2):
                     ):
                         _frontier_mask_view[y, x] = 1
 
-    for y in range(1, GRID_SIZE_VAL - 1):
-        for x in range(1, GRID_SIZE_VAL - 1):
+    for y in range(ay0, ay1 + 1):
+        for x in range(ax0, ax1 + 1):
             if _frontier_mask_view[y, x] == 0:
                 continue
             all_frontiers.append((x, y))
