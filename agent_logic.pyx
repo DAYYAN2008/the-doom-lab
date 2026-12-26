@@ -120,15 +120,23 @@ cdef cnp.ndarray _nav_grid_arr = np.zeros((GRID_SIZE_VAL, GRID_SIZE_VAL), dtype=
 cdef cnp.ndarray _visited_grid_arr = np.zeros((GRID_SIZE_VAL, GRID_SIZE_VAL), dtype=np.uint8)
 cdef cnp.ndarray _free_stamp_arr = np.zeros((GRID_SIZE_VAL, GRID_SIZE_VAL), dtype=np.uint32)
 cdef cnp.ndarray _occ_stamp_arr = np.zeros((GRID_SIZE_VAL, GRID_SIZE_VAL), dtype=np.uint32)
+cdef cnp.ndarray _sill_hits_arr = np.zeros((GRID_SIZE_VAL, GRID_SIZE_VAL), dtype=np.uint8)
 cdef signed char[:, ::1] _log_odds_view = _log_odds_arr
 cdef unsigned char[:, ::1] _nav_grid_view = _nav_grid_arr
 cdef unsigned char[:, ::1] _visited_grid_view = _visited_grid_arr
 cdef unsigned int[:, ::1] _free_stamp_view = _free_stamp_arr
 cdef unsigned int[:, ::1] _occ_stamp_view = _occ_stamp_arr
+cdef unsigned char[:, ::1] _sill_hits_view = _sill_hits_arr
 cdef unsigned int _update_tick = 0
 cdef double _map_origin_x = 0.0
 cdef double _map_origin_y = 0.0
 cdef bint _map_initialized = False
+
+# Active explored grid bounds (updated in O(1) as cells are visited or raycast)
+cdef int _active_min_gx = GRID_CENTER_VAL
+cdef int _active_max_gx = GRID_CENTER_VAL
+cdef int _active_min_gy = GRID_CENTER_VAL
+cdef int _active_max_gy = GRID_CENTER_VAL
 
 # Pre-allocated Cython buffers for frontier detection, clustering, and binary-heap A*
 cdef cnp.ndarray _frontier_mask_arr = np.zeros((GRID_SIZE_VAL, GRID_SIZE_VAL), dtype=np.uint8)
@@ -270,8 +278,10 @@ cpdef dict project_depth_to_world(
     """Project a horizon slice of depth_buf into Doom world coordinates (X_w, Y_w).
 
     Filters out dynamic actor pixels via labels_buf and dynamic_label_mask, takes
-    the per-column minimum valid depth in [1, 254], and back-projects through the
-    calibrated pinhole model into Doom world space.
+    the per-column maximum valid static depth below wall_sat (63 at w<=160, 127 at
+    w<=320, 255 at w>=640) so ascending stair risers clear cleanly, treats saturated
+    wall readings as max-range free rays, and back-projects through the calibrated
+    pinhole model z_c = (max_d + DEPTH_OFFSET) * DEPTH_SCALE into Doom world space.
 
     Returns a dict with:
       - world_x: float64[W] world X hit (or max-range endpoint when is_wall_hit == 0)
@@ -456,23 +466,28 @@ cdef void bresenham_ray(
             cy += sy
 
 
-cpdef void reset_occupancy_map(double start_x, double start_y):
-    """Reset log-odds, visited, navigation grids, and exploration planner state."""
+cpdef void reset_episode_state(double start_x=0.0, double start_y=0.0, bint clear_persistent_goals=False):
+    """Explicitly reset all per-episode occupancy, planner, combat, pickup, and route state.
+
+    When clear_persistent_goals=True, also clears configured --exit goal and --route waypoints.
+    """
     global _map_origin_x, _map_origin_y, _map_initialized, _update_tick
+    global _active_min_gx, _active_max_gx, _active_min_gy, _active_max_gy
     global _has_goal, _goal_is_door, _goal_gx, _goal_gy, _door_face_gx, _door_face_gy
     global _last_plan_step, _goal_stuck_count, _goal_progress_step, _goal_best_dist
-    global _current_path, _last_frontiers
+    global _current_path, _last_frontiers, _current_step_num
     global _pos_hist_count, _pos_hist_head, _recovery_mode, _recovery_timer
     global _recovery_turn_dir, _stuck_cooldown, _use_tried_for_stuck
     global _dead_object_ids, _blacklisted_pickup_ids, _seen_health_pickups, _seen_ammo_pickups, _latest_labels
     global _seen_armor_pickups, _seen_weapon_pickups, _collected_armor, _collected_weapon, _pickup_target_kind, _pickup_start_step
     global _last_killcount, _combat_target_id, _combat_strafe_dir, _combat_strafe_timer
     global _prev_damage_taken, _prev_health, _damage_scan_tics, _damage_scan_cooldown
-    global _goal_is_pickup, _goal_is_exit, _pickup_target_id, _exit_check_step
+    global _goal_is_pickup, _goal_is_exit, _pickup_target_id, _pickup_target_is_health, _exit_check_step
     global _route_idx, _route_last_door_done, _route_need_rejoin, _route_rejoin_target_idx
     global _route_rejoin_path, _route_rejoin_plan_step, _route_door_state, _route_door_timer
     global _route_door_retries, _route_door_depth_before, _route_wp_stuck_count
     global _route_last_stuck_wp, _route_failures
+    global _has_exit_goal, _route_mode, _route_waypoints
     cdef int y, x
     for y in range(GRID_SIZE_VAL):
         for x in range(GRID_SIZE_VAL):
@@ -481,15 +496,21 @@ cpdef void reset_occupancy_map(double start_x, double start_y):
             _visited_grid_view[y, x] = 0
             _free_stamp_view[y, x] = 0
             _occ_stamp_view[y, x] = 0
+            _sill_hits_view[y, x] = 0
             _blacklist_until_view[y, x] = 0
             _door_tried_until_view[y, x] = 0
             _temp_block_until_view[y, x] = 0
             _perm_block_view[y, x] = 0
             _perm_blacklist_view[y, x] = 0
     _update_tick = 0
+    _current_step_num = 0
     _map_origin_x = start_x
     _map_origin_y = start_y
     _map_initialized = True
+    _active_min_gx = GRID_CENTER_VAL
+    _active_max_gx = GRID_CENTER_VAL
+    _active_min_gy = GRID_CENTER_VAL
+    _active_max_gy = GRID_CENTER_VAL
 
     _has_goal = False
     _goal_is_door = False
@@ -532,6 +553,7 @@ cpdef void reset_occupancy_map(double start_x, double start_y):
     _damage_scan_tics = 0
     _damage_scan_cooldown = 0
     _pickup_target_id = -1
+    _pickup_target_is_health = True
     _exit_check_step = -100
     _route_idx = 0
     _route_last_door_done = -1
@@ -546,6 +568,15 @@ cpdef void reset_occupancy_map(double start_x, double start_y):
     _route_wp_stuck_count = 0
     _route_last_stuck_wp = -1
     _route_failures = []
+    if clear_persistent_goals:
+        _has_exit_goal = False
+        _route_mode = False
+        _route_waypoints = []
+
+
+cpdef void reset_occupancy_map(double start_x, double start_y):
+    """Reset log-odds, visited, navigation grids, and exploration/route episode state."""
+    reset_episode_state(start_x, start_y, False)
 
 
 cpdef void set_route(list waypoints):
@@ -607,13 +638,8 @@ cpdef void clear_exit_goal():
     _has_exit_goal = False
 
 
-cpdef cnp.ndarray[cnp.uint8_t, ndim=2] build_nav_grid():
-    """Classify log_odds_grid into UNKNOWN(0)/FREE(1)/RAW_OCC(2)/INFLATED(3) with 1-cell inflation.
-
-    Safeguard: cells the player has physically stood in (_visited_grid_view == 1) are treated
-    as traversable (never left as NAV_OCCUPIED). Raw log-odds conflicts are still tracked
-    separately in get_occupancy_stats()['visited_raw_occ_conflicts'] without the override.
-    """
+cdef void _rebuild_nav_grid_c() noexcept nogil:
+    """In-place C rebuild of _nav_grid_view from _log_odds_view without allocating a Python copy."""
     cdef int y, x, ny, nx
     cdef int y_lo, y_hi, x_lo, x_hi
     cdef signed char lo_val
@@ -648,21 +674,31 @@ cpdef cnp.ndarray[cnp.uint8_t, ndim=2] build_nav_grid():
                         if _nav_grid_view[ny, nx] == NAV_FREE_VAL:
                             _nav_grid_view[ny, nx] = NAV_INFLATED_VAL
 
+
+cpdef cnp.ndarray[cnp.uint8_t, ndim=2] build_nav_grid():
+    """Classify log_odds_grid into UNKNOWN(0)/FREE(1)/RAW_OCC(2)/INFLATED(3) with 1-cell inflation.
+
+    Safeguard: cells the player has physically stood in (_visited_grid_view == 1) are treated
+    as traversable (never left as NAV_OCCUPIED). Raw log-odds conflicts are still tracked
+    separately in get_occupancy_stats()['visited_raw_occ_conflicts'] without the override.
+    """
+    with nogil:
+        _rebuild_nav_grid_c()
     return _nav_grid_arr.copy()
 
 
 cpdef cnp.ndarray[cnp.uint8_t, ndim=2] get_nav_grid():
-    """Return a copy of the current 256x256 nav grid (0=Unknown, 1=Free, 2=RawOcc, 3=Inflated)."""
+    """Return a copy of the current 320x320 nav grid (0=Unknown, 1=Free, 2=RawOcc, 3=Inflated)."""
     return _nav_grid_arr.copy()
 
 
 cpdef cnp.ndarray[cnp.uint8_t, ndim=2] get_visited_grid():
-    """Return a copy of the 256x256 uint8 visited-cell mask (1 = player stood in cell)."""
+    """Return a copy of the 320x320 uint8 visited-cell mask (1 = player stood in cell)."""
     return _visited_grid_arr.copy()
 
 
 cpdef cnp.ndarray[cnp.int8_t, ndim=2] get_log_odds_grid():
-    """Return a copy of the raw 256x256 int8 log-odds grid in [-12, +12]."""
+    """Return a copy of the raw 320x320 int8 log-odds grid in [-12, +12]."""
     return _log_odds_arr.copy()
 
 
@@ -700,6 +736,132 @@ cpdef dict get_occupancy_stats():
         "visited_cells": visited_cnt,
         "visited_raw_occ_conflicts": conflict_cnt,
     }
+
+
+cpdef list detect_window_sills(
+    const unsigned char[:, ::1] depth_buf,
+    const unsigned char[:, ::1] labels_buf,
+    double player_x,
+    double player_y,
+    double angle_deg,
+    const unsigned char[::1] dynamic_label_mask=None,
+    double depth_scale=DEPTH_SCALE_DEFAULT,
+    double fov_deg=FOV_X_DEG_DEFAULT,
+):
+    """Detect waist-high impassable window sills from vertical depth steps below the horizon.
+
+    In Freedoom2/Doom, static walls have labels_buf == 0 (floor flats == 1). A waist-high
+    window sill shows a far eye-level wall/opening (band [0.42, 0.52]) directly above a much
+    closer vertical static wall strip (band [0.53, 0.75], >= 6 px tall, rising above row 0.58*H)
+    with depth step (d_eye - d_sill) >= 12 ticks (~85 Doom units, far larger than climbable stairs).
+
+    Returns a list of (sill_world_x, sill_world_y, grid_x, grid_y) detections.
+    """
+    cdef int h = depth_buf.shape[0]
+    cdef int w = depth_buf.shape[1]
+    if h <= 0 or w <= 0 or labels_buf.shape[0] != h or labels_buf.shape[1] != w:
+        return []
+    cdef bint has_mask = dynamic_label_mask is not None and dynamic_label_mask.shape[0] >= 256
+    cdef int y_eye0 = <int>(HORIZON_TOP_FRAC_DEFAULT * h)
+    cdef int y_eye1 = <int>(HORIZON_BOT_FRAC_DEFAULT * h)
+    cdef int y_low0 = y_eye1
+    cdef int y_low1 = <int>(0.75 * h)
+    cdef int y_top_limit = <int>(0.55 * h)
+    cdef int min_wall_run = 10 if h >= 100 else 5
+    if y_low1 > h:
+        y_low1 = h
+    cdef int wall_sat = 63 if w <= 160 else (127 if w <= 320 else DEPTH_MAX_RAW)
+
+    cdef double theta = angle_deg * (M_PI / 180.0)
+    cdef double fwd_x = cos(theta)
+    cdef double fwd_y = sin(theta)
+    cdef double right_x = sin(theta)
+    cdef double right_y = -cos(theta)
+    cdef double half_w = 0.5 * w
+    cdef double tan_half_fov = tan(0.5 * fov_deg * (M_PI / 180.0))
+
+    cdef int u, y, min_d, min_y, run_len, eye_d
+    cdef int gx_s, gy_s
+    cdef unsigned char d, lbl_val
+    cdef double x_ndc, z_c, x_c, swx, swy
+    cdef list detections = []
+
+    for u in range(w):
+        eye_d = 0
+        for y in range(y_eye0, y_eye1):
+            lbl_val = labels_buf[y, u]
+            if lbl_val != 0:
+                continue
+            if has_mask and dynamic_label_mask[lbl_val] != 0:
+                continue
+            d = depth_buf[y, u]
+            if d > 0 and d > eye_d:
+                eye_d = d
+        if eye_d < 36:
+            continue
+
+        min_d = 256
+        min_y = y_low1
+        for y in range(y_low0, y_low1):
+            lbl_val = labels_buf[y, u]
+            if lbl_val != 0:
+                continue
+            if has_mask and dynamic_label_mask[lbl_val] != 0:
+                continue
+            d = depth_buf[y, u]
+            if 4 <= d <= 24 and d < min_d:
+                min_d = d
+                min_y = y
+
+        if min_d == 256 or min_y > y_top_limit:
+            continue
+        if (eye_d if eye_d <= wall_sat else wall_sat) - min_d < 16:
+            continue
+
+        run_len = 0
+        for y in range(y_low0, y_low1):
+            if labels_buf[y, u] == 0:
+                d = depth_buf[y, u]
+                if d >= min_d - 1 and d <= min_d + 1:
+                    run_len += 1
+        if run_len < min_wall_run:
+            continue
+
+        z_c = (<double>min_d + DEPTH_OFFSET_DEFAULT) * depth_scale
+        x_ndc = ((<double>u + 0.5) - half_w) / half_w
+        x_c = z_c * x_ndc * tan_half_fov
+        swx = player_x + z_c * fwd_x + x_c * right_x
+        swy = player_y + z_c * fwd_y + x_c * right_y
+        gx_s = _world_to_grid_coord(swx, _map_origin_x)
+        gy_s = _world_to_grid_coord(swy, _map_origin_y)
+        detections.append((swx, swy, gx_s, gy_s))
+
+    return detections
+
+
+cdef void _mark_window_sills_explore(
+    const unsigned char[:, ::1] depth_buf,
+    const unsigned char[:, ::1] labels_buf,
+    double px,
+    double py,
+    double angle_deg,
+    const unsigned char[::1] dyn_mask,
+):
+    """Temporarily discourage persistently detected waist-high window sills in exploration mode."""
+    cdef list sills = detect_window_sills(depth_buf, labels_buf, px, py, angle_deg, dyn_mask)
+    cdef int gx_s, gy_s, hits
+    for _, _, gx_s, gy_s in sills:
+        if 0 <= gx_s < GRID_SIZE_VAL and 0 <= gy_s < GRID_SIZE_VAL:
+            if _visited_grid_view[gy_s, gx_s] != 0:
+                continue
+            if _door_tried_until_view[gy_s, gx_s] > _current_step_num:
+                continue
+            hits = <int>_sill_hits_view[gy_s, gx_s] + 1
+            if hits > 250:
+                hits = 250
+            _sill_hits_view[gy_s, gx_s] = <unsigned char>hits
+            if hits >= 4:
+                _temp_block_until_view[gy_s, gx_s] = _current_step_num + 400
 
 
 cpdef dict update_occupancy_map(
@@ -790,8 +952,9 @@ cpdef dict update_occupancy_map(
                 gy_h,
                 is_hit,
             )
-
-    build_nav_grid()
+        _rebuild_nav_grid_c()
+    if not _route_mode:
+        _mark_window_sills_explore(depth_buf, labels_buf, px, py, angle_deg, dyn_mask)
     return proj
 
 
@@ -1370,6 +1533,44 @@ cpdef dict get_planner_debug_state():
     }
 
 
+cpdef dict get_agent_diagnostics():
+    """Return a structured snapshot of internal agent state for live watch overlays and tests."""
+    cdef str goal_kind = "none"
+    if _has_goal:
+        if _goal_is_exit:
+            goal_kind = "exit"
+        elif _goal_is_door:
+            goal_kind = "door"
+        elif _goal_is_pickup:
+            goal_kind = "pickup"
+        elif _route_mode:
+            goal_kind = "waypoint"
+        else:
+            goal_kind = "frontier"
+    return {
+        "mode": "route" if _route_mode else "explore",
+        "step": _current_step_num,
+        "goal_kind": goal_kind,
+        "goal": (_goal_gx, _goal_gy) if _has_goal else None,
+        "path_len": len(_current_path),
+        "frontier_count": len(_last_frontiers),
+        "recovery_mode": _recovery_mode,
+        "route_wp_index": _route_idx if _route_mode else None,
+        "route_num_waypoints": len(_route_waypoints) if _route_mode else 0,
+        "route_door_state": _route_door_state if _route_mode else 0,
+        "route_rejoining": bool(_route_need_rejoin) if _route_mode else False,
+        "route_failures": len(_route_failures) if _route_mode else 0,
+        "seen_pickups": {
+            "health": len(_seen_health_pickups),
+            "ammo": len(_seen_ammo_pickups),
+            "armor": len(_seen_armor_pickups),
+            "weapon": len(_seen_weapon_pickups),
+        },
+        "active_bounds": (_active_min_gx, _active_max_gx, _active_min_gy, _active_max_gy),
+        "smooth_mode": bool(_smooth_mode),
+    }
+
+
 cdef int _measure_center_depth(const unsigned char[:, ::1] depth_buf) noexcept nogil:
     """Return max depth in the center 16% horizon band (used to verify door opening)."""
     cdef int h = depth_buf.shape[0]
@@ -1797,8 +1998,9 @@ cdef list _route_step(
             else:
                 _route_last_stuck_wp = _route_idx
                 _route_wp_stuck_count = 1
-            # Temporarily block unvisited cells directly in front of player (e.g. waist-high ledges/pits)
-            # in a small patch so A* rejoin routes around them instead of sliding along the same wall.
+            # Temporarily block unvisited cells directly in front of player (e.g. waist-high ledges/pits),
+            # along the waypoint vector, and along the start of _route_rejoin_path so A* routes around them
+            # even when combat spins angle_deg away from the obstacle.
             blk_rad = angle_deg * (M_PI / 180.0)
             for bk in range(1, 3):
                 bgx = _world_to_grid_coord(px + (<double>bk) * 16.0 * cos(blk_rad), _map_origin_x)
@@ -1807,16 +2009,46 @@ cdef list _route_step(
                     for turn_l in range(-1, 2):
                         if 0 <= bgx + turn_l < GRID_SIZE_VAL and 0 <= bgy + d_now < GRID_SIZE_VAL:
                             if _visited_grid_view[bgy + d_now, bgx + turn_l] == 0:
-                                _temp_block_until_view[bgy + d_now, bgx + turn_l] = step + 250
+                                _temp_block_until_view[bgy + d_now, bgx + turn_l] = step + 350
+                                if _route_wp_stuck_count >= 2:
+                                    _perm_block_view[bgy + d_now, bgx + turn_l] = 1
 
-            # Never skip a required door/exit; only skip a normal move waypoint after repeated stalls
-            # if the next waypoint is not far away across an unmapped barrier.
+            blk_rad = atan2(wp_y - py, wp_x - px)
+            for bk in range(1, 4):
+                bgx = _world_to_grid_coord(px + (<double>bk) * 16.0 * cos(blk_rad), _map_origin_x)
+                bgy = _world_to_grid_coord(py + (<double>bk) * 16.0 * sin(blk_rad), _map_origin_y)
+                for d_now in range(-1, 2):
+                    for turn_l in range(-1, 2):
+                        if 0 <= bgx + turn_l < GRID_SIZE_VAL and 0 <= bgy + d_now < GRID_SIZE_VAL:
+                            if _visited_grid_view[bgy + d_now, bgx + turn_l] == 0:
+                                _temp_block_until_view[bgy + d_now, bgx + turn_l] = step + 350
+                                if _route_wp_stuck_count >= 2:
+                                    _perm_block_view[bgy + d_now, bgx + turn_l] = 1
+
+            if _route_rejoin_path:
+                for bk in range(min(4, len(_route_rejoin_path))):
+                    bgx, bgy = _route_rejoin_path[bk]
+                    if (bgx - gx_p) * (bgx - gx_p) + (bgy - gy_p) * (bgy - gy_p) <= 16:
+                        for d_now in range(-1, 2):
+                            for turn_l in range(-1, 2):
+                                if 0 <= bgx + turn_l < GRID_SIZE_VAL and 0 <= bgy + d_now < GRID_SIZE_VAL:
+                                    if _visited_grid_view[bgy + d_now, bgx + turn_l] == 0:
+                                        _temp_block_until_view[bgy + d_now, bgx + turn_l] = step + 350
+                                        if _route_wp_stuck_count >= 2:
+                                            _perm_block_view[bgy + d_now, bgx + turn_l] = 1
+
+            # Never skip a required door/exit; advance a stalled MOVE waypoint onto the next waypoint
+            # (up to next_req inclusive) after repeated stalls so pit/ledge loops cannot pin _route_idx.
             if _route_wp_stuck_count >= 2 and wp_type == ROUTE_WP_MOVE and _route_idx + 1 <= next_req:
                 d_next = sqrt(
                     (_route_waypoints[_route_idx + 1][0] - px) * (_route_waypoints[_route_idx + 1][0] - px)
                     + (_route_waypoints[_route_idx + 1][1] - py) * (_route_waypoints[_route_idx + 1][1] - py)
                 )
-                if _route_waypoints[_route_idx + 1][2] == ROUTE_WP_MOVE or d_next <= 280.0:
+                if (
+                    _route_waypoints[_route_idx + 1][2] == ROUTE_WP_MOVE
+                    or d_next <= 280.0
+                    or _route_wp_stuck_count >= 3
+                ):
                     _route_idx += 1
                     _route_wp_stuck_count = 0
 
@@ -2017,8 +2249,15 @@ cdef list _route_step(
     wp_type = _route_waypoints[_route_idx][2]
     d_to_wp = sqrt((wp_x - px) * (wp_x - px) + (wp_y - py) * (wp_y - py))
 
-    # 7. Trigger door or exit switch interaction when within approach range
-    if wp_type == ROUTE_WP_DOOR and d_to_wp <= 36.0:
+    # 7. Trigger door or exit switch interaction when within Doom USE approach range
+    if wp_type == ROUTE_WP_DOOR and (
+        d_to_wp <= 48.0
+        or (
+            d_to_wp <= 64.0
+            and fabs(_wrap_angle_deg(wp_ang - angle_deg)) <= 35.0
+            and _measure_center_depth(depth_buf) <= 8
+        )
+    ):
         _route_door_state = RDOOR_FACE
         _route_door_timer = 22 if _smooth_mode else 10
         _route_door_retries = 0
@@ -2408,28 +2647,33 @@ cpdef list decide_action(
         desired_deg = atan2(door_wy - py, door_wx - px) * (180.0 / M_PI)
         err_deg = _wrap_angle_deg(desired_deg - angle_deg)
         _recovery_timer -= 1
-        if fabs(err_deg) <= 12.0 or _recovery_timer <= 0:
+        if fabs(err_deg) <= 10.0 or _recovery_timer <= 0:
             _recovery_mode = REC_DOOR_USE
             _recovery_timer = 2
-            return [0, 0, 0, 0, 0, 0, 0, 1, 0, 0.0]
-        if err_deg > 0.0:
-            turn_l = 1
-        else:
-            turn_r = 1
-        return [0, 0, turn_l, turn_r, 0, 0, 0, 0, 0, 0.0]
+            return [0, 0, 0, 0, 0, 0, 0, 1, 0, _clamp_turn_delta(err_deg, 60.0)]
+        return [0, 0, 0, 0, 0, 0, 0, 0, 0, _clamp_turn_delta(err_deg, 60.0)]
 
     elif _recovery_mode == REC_DOOR_USE:
         use = 1
         _recovery_timer -= 1
         if _recovery_timer <= 0:
             _recovery_mode = REC_DOOR_WAIT
-            _recovery_timer = 12
+            _recovery_timer = 14
         return [0, 0, 0, 0, 0, 0, 0, use, 0, 0.0]
 
     elif _recovery_mode == REC_DOOR_WAIT:
-        # Release USE and wait briefly for door to open into depth buffer
+        # Release USE and wait briefly for door to open into depth buffer; nudge forward once open
         _recovery_timer -= 1
-        if _recovery_timer <= 0 or _nav_grid_view[_door_face_gy, _door_face_gx] != NAV_OCCUPIED_VAL:
+        if _nav_grid_view[_door_face_gy, _door_face_gx] != NAV_OCCUPIED_VAL:
+            _mark_door_tried(_door_face_gx, _door_face_gy, 5, step + 600)
+            _recovery_mode = REC_NONE
+            _has_goal = False
+            _goal_is_door = False
+            _stuck_cooldown = 16
+            _pos_hist_count = 0
+            _last_plan_step = -100
+            return [1, 0, 0, 0, 0, 0, 0, 0, 1, 0.0]
+        if _recovery_timer <= 0:
             _mark_door_tried(_door_face_gx, _door_face_gy, 5, step + 600)
             _recovery_mode = REC_NONE
             _has_goal = False
@@ -2779,23 +3023,6 @@ cpdef list decide_action(
     desired_deg = atan2(look_wy - py, look_wx - px) * (180.0 / M_PI)
     err_deg = _wrap_angle_deg(desired_deg - angle_deg)
 
-    # Turning dead zone (+/- 8 deg), smooth arc up to 45 deg, turn-in-place beyond 45 deg
-    if fabs(err_deg) <= 8.0:
-        fwd = 1
-        speed = 1
-    elif fabs(err_deg) <= 45.0:
-        fwd = 1
-        speed = 1
-        if err_deg > 0.0:
-            turn_l = 1
-        else:
-            turn_r = 1
-    else:
-        fwd = 0
-        speed = 1
-        if err_deg > 0.0:
-            turn_l = 1
-        else:
-            turn_r = 1
-
-    return [fwd, back, turn_l, turn_r, strafe_l, strafe_r, attack, use, speed, 0.0]
+    # Smooth continuous yaw steering via TURN_LEFT_RIGHT_DELTA (respects --smooth max turn rate)
+    fwd = 1 if fabs(err_deg) <= (60.0 if _smooth_mode else 75.0) else 0
+    return [fwd, 0, 0, 0, 0, 0, 0, 0, 1, _clamp_turn_delta(err_deg, 60.0)]
