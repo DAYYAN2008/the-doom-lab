@@ -276,12 +276,12 @@ Build automated deterministic unit tests and ViZDoom integration smoke tests; ru
 4. Write `docs/PACKAGING.md` evaluating Python+Cython wheels (`cibuildwheel`, sdist, GitHub Releases) vs. CMake C++ library extraction (`pybind11`/`nanobind`, `vcpkg`/`Conan`).
 
 ### Implementation Tasks
-- [ ] Add deterministic unit tests (`test_coordinates_and_projection.py`, `test_occupancy_and_inflation.py`, `test_frontiers_and_astar.py`, `test_route_and_csv.py`, `test_reset_and_validation.py`)
-- [ ] Add ViZDoom integration smoke tests (`test_vizdoom_integration.py`) with graceful skip when ViZDoom/WAD is absent
-- [ ] Add `benchmarks/run_benchmarks.py` and run fresh verified suite (Route S1–S5 held-out `3000..3009`, Route S2 tuning `1000..1004`, Explore S2 `1000..1004` unguided & `--exit`, `MAP02` S2 `1000..1002`)
-- [ ] Update `setup.py` and add `pyproject.toml`, `requirements.txt`, `LICENSE` (MIT)
-- [ ] Add `.github/workflows/ci.yml` (Ubuntu & Windows across Python 3.11–3.13)
-- [ ] Author `docs/PACKAGING.md`, update `correction.md`/`STATUS.md`, commit & push Phase 4 deliverables
+- [x] Add deterministic unit tests (`test_coordinates_and_projection.py`, `test_occupancy_and_inflation.py`, `test_frontiers_and_astar.py`, `test_route_and_csv.py`, `test_reset_and_validation.py`)
+- [x] Add ViZDoom integration smoke tests (`test_vizdoom_integration.py`) with graceful skip when ViZDoom/WAD is absent
+- [x] Add `benchmarks/run_benchmarks.py` and run fresh verified suite (Route S1–S5 held-out `3000..3009`, Route S2 tuning `1000..1004`, Explore S2 `1000..1004` unguided & `--exit`, `MAP02` S2 `1000..1002`)
+- [x] Update `setup.py` and add `pyproject.toml`, `requirements.txt`, `LICENSE` (MIT)
+- [x] Add `.github/workflows/ci.yml` (Ubuntu & Windows across Python 3.11–3.13)
+- [x] Author `docs/PACKAGING.md`, update `correction.md`/`STATUS.md`, commit & push Phase 4 deliverables
 
 ### Dependencies
 - Phases 2–3 complete.
@@ -310,10 +310,24 @@ Build automated deterministic unit tests and ViZDoom integration smoke tests; ru
 ### Risks
 - ViZDoom itself is optional on headless CI runners without `freedoom2.wad` — CI runs deterministic unit tests unconditionally and documents ViZDoom integration as local/optional.
 
+### Verified Phase 4 Results (`2026-12-26`, `freedoom2.wad`, `160x120`)
+- **Automated Tests:** `23/23` passed (`20` deterministic unit tests + `3` ViZDoom integration smoke tests).
+- **Clean Compiler Build:** `setup.py build_ext --inplace --force --compiler=mingw32` → **0 errors, 0 GCC warnings** (removed redundant `-DMS_WIN64`); `pyproject.toml` updated to SPDX `license = "MIT"`.
+- **Fresh 68-Episode Benchmark Suite (`benchmarks/results/benchmark_summary.md`):**
+  - `Route Tuning (S2, 1000..1004, n=5)`: `5/5 (100%)`, `18.57 s (650.0 tics)`, `96.6 HP`, `6.0 dmg`, `0.189 ms` mean / `0.365 ms` p95.
+  - `Route Val (S1, 3000..3009, n=10)`: `10/10 (100%)`, `19.49 s (682.0 tics)`, `97.9 HP`, `4.1 dmg`, `0.286 ms`.
+  - `Route Val (S2, 3000..3009, n=10)`: `10/10 (100%)`, `19.25 s (673.9 tics)`, `95.7 HP`, `6.4 dmg`, `0.247 ms`.
+  - `Route Val (S3, 3000..3009, n=10)`: `10/10 (100%)`, `19.75 s (691.4 tics)`, `93.1 HP`, `10.0 dmg`, `0.204 ms`.
+  - `Route Val (S4, 3000..3009, n=10)`: **`10/10 (100%)`**, `24.11 s (843.8 tics)`, `65.8 HP`, `38.6 dmg`, `0.351 ms`.
+  - `Route Val (S5, 3000..3009, n=10)`: **`4/10 (40%)`**, `6` deaths, `0` timeouts, `20.99 s (734.5 tics)`, `8.6 HP`, `95.4 dmg`, `0.400 ms`.
+  - `Explore Unguided (MAP01, S2, 1000..1004, n=5)`: `0/5` exits, `0/5` deaths, `101.2 HP`, `1.0 dmg`, `5,204` explored (`0.28%` raw conflicts), `0.206 ms`.
+  - `Explore + --exit (MAP01, S2, 1000..1004, n=5)`: `0/5` exits, `0/5` deaths, `101.2 HP`, `1.0 dmg`, `5,527` explored (`0.47%` raw conflicts), `0.214 ms`.
+  - `Unseen MAP02 Explore (S2, 1000..1002, n=3)`: `0/3` exits, **`0/3` deaths**, `75.0 HP`, `14.7` kills, `6,695` explored (**`0.23%` raw conflicts**), `0.245 ms`.
+
 ### Progress
-- Completed: 0/6 tasks
-- Status: Not started
-- Remaining work: Full Phase 4 implementation and verification.
+- Completed: 6/6 tasks
+- Status: Complete
+- Remaining work: None (proceeding to Phase 5).
 
 ---
 

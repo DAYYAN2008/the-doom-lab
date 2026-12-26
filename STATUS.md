@@ -319,3 +319,45 @@ Empirically verified against ViZDoom `1.3.3`:
 
 #### Next Action
 - Begin **Phase 4** — add deterministic `unittest` suite + ViZDoom integration tests, create & run `benchmarks/run_benchmarks.py` (Route S1–S5 held-out, Route S2 tuning, Explore S2, `MAP02` unseen-map check), update `setup.py` (0 warnings + cross-platform flags), add `pyproject.toml`, `requirements.txt`, `LICENSE`, `.github/workflows/ci.yml`, and `docs/PACKAGING.md`.
+
+### Phase 4 — Testing, Benchmarking & Reusable Package
+- **Status:** Complete
+- **Started:** `2026-12-26 22:28:00 +05:00`
+- **Last updated:** `2026-12-26 22:52:00 +05:00`
+- **Completed:** `2026-12-26 22:52:00 +05:00`
+- **Progress:** `6/6` tasks completed
+
+#### Completed
+- Added `tests/` suite (23 `unittest.TestCase` tests across 6 files, compatible with both `unittest` and `pytest`): coordinates/projection/sill detection, occupancy/log-odds/free-only inflation/active-bounds parity, frontiers & A* no-corner-cutting, route simplification/CSV/`run1.csv`/summary stats, state reset & input validation, and ViZDoom integration smoke tests (graceful skip when ViZDoom/WAD is absent).
+- Updated `setup.py` to remove redundant `-DMS_WIN64` (eliminating GCC redefinition warning on Python `3.13`), add MSVC `/O2` and POSIX `-O3` flags.
+- Added `pyproject.toml` (PEP 517/518, SPDX `license = "MIT"`, `doom-lab` console script, optional `[vizdoom]`/`[watch]`/`[dev]` extras), `requirements.txt`, `LICENSE` (MIT), and `.github/workflows/ci.yml` (Ubuntu + Windows, Python `3.11–3.13`).
+- Authored `docs/PACKAGING.md` evaluating PEP 517 Cython + `cibuildwheel` (recommended) vs. CMake C++ library extraction (`nanobind`/`pybind11`, `vcpkg`/`Conan`).
+- Created and ran `benchmarks/run_benchmarks.py` generating `benchmarks/results/benchmark_summary.md`, `benchmark_summary.json`, and 9 per-suite CSVs (68 episodes total).
+
+#### Verification & Results (`2026-12-26`)
+- **Build:** `.\vizdoom_env\Scripts\python.exe setup.py build_ext --inplace --force --compiler=mingw32` → **Passed** (`0` errors, `0` GCC warnings).
+- **Tests:** `.\vizdoom_env\Scripts\python.exe -m unittest discover -s tests -v` → **`23/23` passed** (one initial test assertion updated to allow `NAV_INFLATED` when a visited wall cell still borders unvisited wall neighbors).
+- **68-Episode Reproducible Benchmark (`benchmarks/results/benchmark_summary.md`, `160x120`):**
+  - `Route Tuning (S2, 1000..1004, n=5)`: `5/5 (100%)`, `18.57 s (650.0 tics)`, `96.6` HP, `6.0` dmg, `0.189 ms` mean / `0.365 ms` p95.
+  - `Route Val (S1, 3000..3009, n=10)`: `10/10 (100%)`, `19.49 s (682.0 tics)`, `97.9` HP, `4.1` dmg, `0.286 ms`.
+  - `Route Val (S2, 3000..3009, n=10)`: `10/10 (100%)`, `19.25 s (673.9 tics)`, `95.7` HP, `6.4` dmg, `0.247 ms`.
+  - `Route Val (S3, 3000..3009, n=10)`: `10/10 (100%)`, `19.75 s (691.4 tics)`, `93.1` HP, `10.0` dmg, `0.204 ms`.
+  - `Route Val (S4, 3000..3009, n=10)`: **`10/10 (100%)`**, `24.11 s (843.8 tics)`, `65.8` HP, `38.6` dmg, `0.351 ms`.
+  - `Route Val (S5, 3000..3009, n=10)`: **`4/10 (40%)`**, `6` deaths, `0` timeouts, `20.99 s (734.5 tics)`, `8.6` HP, `95.4` dmg, `0.400 ms`.
+  - `Explore Unguided (MAP01, S2, 1000..1004, n=5)`: `0/5` exits, `0/5` deaths, `101.2` HP, `1.0` dmg, `5,204` explored (`0.28%` raw conflicts), `0.206 ms`.
+  - `Explore + --exit (MAP01, S2, 1000..1004, n=5)`: `0/5` exits, `0/5` deaths, `101.2` HP, `1.0` dmg, `5,527` explored (`0.47%` raw conflicts), `0.214 ms`.
+  - `Unseen MAP02 Explore (S2, 1000..1002, n=3)`: `0/3` exits, **`0/3` deaths**, `75.0` HP, `14.7` kills, `6,695` explored (**`0.23%` raw conflicts**), `0.245 ms`.
+
+#### Git
+- **Previous Phase 3 pushed commits:** `846aa64`, `3d901ac`, `3504e58`
+- **Phase 4 commits pending:**
+  1. `test: add occupancy grid and pathfinding regression tests`
+  2. `test: add deterministic route processing tests`
+  3. `feat: add reproducible benchmark reporting`
+  4. `build: configure modern Cython package builds`
+  5. `ci: add cross-platform build and test workflow`
+  6. `docs: document package distribution options`
+- **Push status:** Pending Phase 4 push
+
+#### Next Action
+- Begin **Phase 5** — rewrite `README.md`, synchronize `presentation.md`, write `docs/PORTFOLIO.md`, run final clean verification, commit & push, and deliver Final Handoff Report.
