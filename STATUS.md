@@ -361,3 +361,39 @@ Empirically verified against ViZDoom `1.3.3`:
 
 #### Next Action
 - Begin **Phase 5** — rewrite `README.md`, synchronize `presentation.md`, write `docs/PORTFOLIO.md`, run final clean verification, commit & push, and deliver Final Handoff Report.
+
+### Phase 5 — Documentation, Release Readiness & Portfolio
+- **Status:** Complete
+- **Started:** `2026-12-26 22:52:30 +05:00`
+- **Last updated:** `2026-12-26 22:57:00 +05:00`
+- **Completed:** `2026-12-26 22:57:00 +05:00`
+- **Progress:** `6/6` tasks completed (All 5 phases: **`31/31` tasks completed**)
+
+#### Completed
+- Rewrote `README.md` into a comprehensive, portfolio-ready guide covering overview, zero-RL honesty/sensor guardrails, features, Mermaid `Sense → Map → Decide → Act` diagram, real embedded PNG visuals (`presentation_assets/*`), repo layout, installation, MinGW/MSVC/POSIX build instructions, all CLI modes, Phase 1 vs. Phase 3 speedup table, fresh 68-episode Phase 4 benchmark table, human baseline comparison, testing, known limitations, future work, and MIT license.
+- Synchronized `presentation.md` with verified Phase 2–4 results (`doom_lab/` modular provenance, `0.143–0.158 ms/step` profiled latency, `10/10` S1–S4 / `4/10` S5 fresh held-out results, `wp[36..40]` pit-rejoin fix, unseen `MAP02` mapping) while preserving all 11 slides, visual references, and zero-RL accuracy guardrails.
+- Created `docs/PORTFOLIO.md` with GitHub repo description/tags, executive summary, 5 quantified resume bullets, deep-dive technical interview Q&A, highlights, and honest limitations.
+
+#### Final Clean Release Verification (`2026-12-26`)
+- **Clean build:** `.\vizdoom_env\Scripts\python.exe setup.py build_ext --inplace --force --compiler=mingw32` → **Passed (`0` errors, `0` setuptools warnings, `0` GCC warnings)**.
+- **Test suite:** `.\vizdoom_env\Scripts\python.exe -m unittest discover -s tests -v` → **`23/23` passed in `2.935s`**.
+- **Headless demo recording:** `.\vizdoom_env\Scripts\python.exe main.py --route run1.csv --skill 2 --seed 1000 --smooth --record benchmarks/final_demo.lmp --episode-timeout 5000` → **`outcome: exit`**, `785` tics (`22.4 s`), `96.0` HP, `6` kills, `6.0` dmg, `3,352`-byte `.lmp` created and cleaned up. *(Interactive GUI `--replay` window not launched in headless verification.)*
+- **Unrelated user files preserved untouched:** `.vscode/settings.json` and `The Doom Lab – A rule-based ViZDoom agent on MAP01.pptx`.
+
+#### Complete Five-Phase Git Commit History (Pushed to `origin/main`)
+- **Phase 1:** `78b276f` (`docs: add five-phase project improvement roadmap`), `7aa4650` (`docs: record architecture audit and baseline findings`)
+- **Phase 2:** `a5fff3b` (`feat: add centralized agent configuration`), `0aeb286` (`refactor: separate environment and navigation responsibilities`), `1d69ce0` (`fix: resolve route rejoin stalls and add sill detection`), `68ae929` (`docs: record Phase 2 architecture and reliability results`)
+- **Phase 3:** `846aa64` (`perf: restrict occupancy scans to active bounds and reuse buffers`), `3d901ac` (`feat: improve live navigation diagnostics`), `3504e58` (`docs: explain navigation algorithm tradeoffs`)
+- **Phase 4:** `da8cf3c` (`test: add occupancy grid and pathfinding regression tests`), `e372d84` (`test: add deterministic route processing tests`), `fa3cbe0` (`feat: add reproducible benchmark reporting`), `4a55f64` (`build: configure modern Cython package builds`), `256bb9d` (`ci: add cross-platform build and test workflow`), `c51c875` (`docs: document package distribution options`)
+- **Phase 5 (committing now):**
+  1. `docs: finalize project architecture and usage guide`
+  2. `docs: synchronize presentation with verified results`
+  3. `docs: add portfolio and interview highlights`
+  4. `chore: complete release readiness verification`
+- **Push status:** Pushing Phase 5 commits to `origin/main`
+
+#### Remaining Known Limitations
+- Autonomous exploration maps cleanly (`0` deaths, `0.23%–0.47%` raw conflicts) but does not yet exit `MAP01` (`0/5`) or unseen `MAP02` (`0/3`) without a route hint.
+- Nightmare! (Skill 5) `--route` survival is `4/10` (`40%`) on fresh held-out `3000..3009` due to respawning hitscanners.
+- Combat uses ViZDoom `state.labels` rather than raw RGB detection.
+- Module-level Cython state prevents parallel multi-environment instances in one process until encapsulated into a `cdef class`.

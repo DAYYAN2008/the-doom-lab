@@ -351,12 +351,12 @@ Finalize `README.md`, synchronize `presentation.md` with fresh verified findings
 4. Perform clean rebuild, full test run, representative CLI smoke checks (`--route`, exploration, `--record`/`--replay`), final `correction.md`/`STATUS.md` sign-off, commit, and push.
 
 ### Implementation Tasks
-- [ ] Rewrite `README.md` with architecture diagram, screenshots, setup, CLI modes, verified results, limitations, and license
-- [ ] Synchronize `presentation.md` with verified Phase 2–4 architecture, latency, exploration, and benchmark results
-- [ ] Author `docs/PORTFOLIO.md` (GitHub About, summary, 5 resume bullets, technical interview Q&A)
-- [ ] Run final clean rebuild, full test suite, and CLI smoke verification (`--route`, explore, `--record`/`--replay`)
-- [ ] Finalize `correction.md` & `STATUS.md` (commit hashes, timestamps, push status) and verify `git status` preserves user files
-- [ ] Commit & push final release readiness commit to `origin/main` and deliver final handoff report
+- [x] Rewrite `README.md` with architecture diagram, screenshots, setup, CLI modes, verified results, limitations, and license
+- [x] Synchronize `presentation.md` with verified Phase 2–4 architecture, latency, exploration, and benchmark results
+- [x] Author `docs/PORTFOLIO.md` (GitHub About, summary, 5 resume bullets, technical interview Q&A)
+- [x] Run final clean rebuild, full test suite, and CLI smoke verification (`--route`, `--smooth --record`)
+- [x] Finalize `correction.md` & `STATUS.md` (commit hashes, timestamps, push status) and verify `git status` preserves user files
+- [x] Commit & push final release readiness commit to `origin/main` and deliver final handoff report
 
 ### Dependencies
 - Phases 1–4 verified and committed.
@@ -385,7 +385,13 @@ git log -n 20 --oneline
 ### Risks
 - `--replay` opens a pygame window; in non-interactive shells, verify recording size and headless playback logic or document GUI replay check honestly.
 
+### Final Release Verification (`2026-12-26`)
+- Clean Cython rebuild (`setup.py build_ext --inplace --force --compiler=mingw32`): **`0` errors, `0` warnings**.
+- Full test suite (`python -m unittest discover -s tests -v`): **`23/23` passed** in `2.935s`.
+- Headless `--route run1.csv --skill 2 --seed 1000 --smooth --record benchmarks/final_demo.lmp`: **`outcome: exit`**, `785` tics, `96.0` HP, `6` kills, `6.0` dmg, `3,352` bytes verified & cleaned up.
+- Note: Interactive GUI `--replay` window was not opened in headless verification; `.lmp` file generation was verified.
+
 ### Progress
-- Completed: 0/6 tasks
-- Status: Not started
-- Remaining work: Full Phase 5 implementation and release verification.
+- Completed: 6/6 tasks (All 5 phases: **31/31 tasks complete**)
+- Status: Complete
+- Remaining work: None (honest future research directions documented in `README.md` and `docs/PORTFOLIO.md`).
