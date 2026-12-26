@@ -1,0 +1,11 @@
+mode,skill,seed,outcome,tics,hp,kills,damage_taken
+route,2,3000,exit,670,100.0,7,2.0
+route,2,3001,exit,631,90.0,7,12.0
+route,2,3002,exit,788,102.0,7,0.0
+route,2,3003,exit,641,97.0,6,6.0
+route,2,3004,exit,655,93.0,6,8.0
+route,2,3005,exit,705,92.0,6,10.0
+route,2,3006,exit,607,98.0,5,4.0
+route,2,3007,exit,653,88.0,5,14.0
+route,2,3008,exit,673,100.0,6,2.0
+route,2,3009,exit,716,97.0,7,6.0

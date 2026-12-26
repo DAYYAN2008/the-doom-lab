@@ -1,0 +1,6 @@
+mode,skill,seed,outcome,tics,hp,kills,damage_taken
+explore,2,1000,timeout,2501,101.0,4,0.0
+explore,2,1001,timeout,2501,104.0,1,0.0
+explore,2,1002,timeout,2501,101.0,4,0.0
+explore,2,1003,timeout,2501,100.0,4,3.0
+explore,2,1004,timeout,2501,100.0,4,2.0
