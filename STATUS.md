@@ -284,3 +284,38 @@ Empirically verified against ViZDoom `1.3.3`:
 
 #### Next Action
 - Begin **Phase 3** — active explored bounding-box scans + reusable 1D projection working buffers in `agent_logic.pyx`, live `--watch` telemetry/mini-map overlay + route PNG overlay, and `docs/ALGORITHMS.md`.
+
+### Phase 3 — Performance, Visualization & Algorithm Evaluation
+- **Status:** Complete
+- **Started:** `2026-12-26 20:04:00 +05:00`
+- **Last updated:** `2026-12-26 22:27:30 +05:00`
+- **Completed:** `2026-12-26 22:27:30 +05:00`
+- **Progress:** `6/6` tasks completed
+
+#### Completed
+- Implemented `O(1)` active explored bounding-box tracking (`_active_min_gx`, `_active_max_gx`, `_active_min_gy`, `_active_max_gy`) in `agent_logic.pyx`, restricting `_rebuild_nav_grid_c()`, `detect_frontiers()`, and `get_occupancy_stats()` to the active explored region (`±2` cell margin) with exact arithmetic `unknown_cells` outside the box.
+- Added pre-allocated reusable 1D ray-projection working buffers (`_work_dyn_mask[256]`, `_work_wx/wy/hit/valid[1024]`) and `cdef void _project_depth_c(...) noexcept nogil`, eliminating per-tic NumPy/dict allocation in `update_occupancy_map()` while preserving the exact public dict API of `project_depth_to_world()`.
+- Caught and fixed a real `nogil` memoryview coercion crash (`Windows fatal exception: access violation`) in `project_depth_to_world()` by binding typed memoryviews (`world_x_v`, `world_y_v`, `is_hit_v`, `is_valid_v`) before entering `with nogil:`. Verified directly with `-X faulthandler` and full 500-step profiling.
+- Enhanced `doom_lab/visualization.py` and `doom_lab/cli.py`: added teal route waypoint/door/exit overlay to `save_nav_debug_png()` (visually verified in `benchmarks/phase3_route_map.png`), plus `render_watch_overlay()` (translucent top-left telemetry strip + `160×160` cropped top-right live occupancy mini-map) toggled via `Tab` or `--no-overlay`.
+- Authored `docs/ALGORITHMS.md` comparing all 6 core classical algorithms against realistic alternatives with Big-O complexity, memory footprint (`7.71 MiB`), cache locality, and measured Phase 1 vs. Phase 3 runtimes.
+
+#### Measurements (`benchmarks/profile_pipeline.py`, `500` steps, `MAP01`, `Skill 2`, `seed=1000`, `160x120`)
+- **`build_nav_grid`:** `0.3606 → 0.0436 ms` (`8.3×` explore) | `0.4138 → 0.0495 ms` (`8.4×` route)
+- **`detect_frontiers`:** `0.3652 → 0.0497 ms` (`7.3×` explore) | `0.4177 → 0.0567 ms` (`7.4×` route)
+- **`update_occupancy_map`:** `0.4361 → 0.0973 ms` (`4.5×` explore) | `0.5033 → 0.0909 ms` (`5.5×` route)
+- **`total_pipeline_step`:** `0.5160 → 0.1584 ms` (`3.3×` explore, p95 `0.3670 ms`) | `0.5785 → 0.1429 ms` (`4.0×` route, p95 `0.3125 ms`)
+- **`800x600 -> 160x120` `total_pipeline_step`:** `0.7103 → 0.2503 ms` (explore) | `1.1068 → 0.2749 ms` (route)
+- **Full episode benchmarks:**
+  - `--route run1.csv` S2 tuning (`1000..1004`, `benchmarks/phase3_route_s2_tuning.csv`): `5/5` exits, `650.0` mean tics, `96.6` HP, `6.0` dmg, **`0.182 ms/step`** (`0.363 ms` p95), `2` stalls.
+  - `--route run1.csv` S2 val (`3000..3004`, `benchmarks/phase3_route_s2_val.csv`): `5/5` exits, `677.0` mean tics, `96.4` HP, `5.6` dmg, **`0.210 ms/step`** (`0.565 ms` p95), `6` stalls.
+
+#### Git
+- **Previous Phase 2 pushed commits:** `a5fff3b`, `0aeb286`, `1d69ce0`, `68ae929`
+- **Phase 3 commits pending:**
+  1. `perf: restrict occupancy scans to active bounds and reuse buffers`
+  2. `feat: improve live navigation diagnostics`
+  3. `docs: explain navigation algorithm tradeoffs`
+- **Push status:** Pending Phase 3 push
+
+#### Next Action
+- Begin **Phase 4** — add deterministic `unittest` suite + ViZDoom integration tests, create & run `benchmarks/run_benchmarks.py` (Route S1–S5 held-out, Route S2 tuning, Explore S2, `MAP02` unseen-map check), update `setup.py` (0 warnings + cross-platform flags), add `pyproject.toml`, `requirements.txt`, `LICENSE`, `.github/workflows/ci.yml`, and `docs/PACKAGING.md`.

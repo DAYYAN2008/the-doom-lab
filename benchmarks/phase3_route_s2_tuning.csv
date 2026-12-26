@@ -1,0 +1,6 @@
+mode,skill,seed,outcome,tics,hp,kills,damage_taken
+benchmark_route,2,1000,exit,673,99.0,7,4.0
+benchmark_route,2,1001,exit,679,93.0,6,10.0
+benchmark_route,2,1002,exit,633,94.0,7,8.0
+benchmark_route,2,1003,exit,684,98.0,6,4.0
+benchmark_route,2,1004,exit,581,99.0,5,4.0

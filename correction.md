@@ -204,12 +204,12 @@ Eliminate full-`320x320` grid scan overhead and per-tic working-buffer allocatio
 4. Author `docs/ALGORITHMS.md` covering A*, BFS frontier clustering, log-odds occupancy grid, Bresenham raycasting, RDP/self-loop route simplification, and contiguous array storage vs. alternatives.
 
 ### Implementation Tasks
-- [ ] Implement active explored bounding-box tracking and bounded scans (`_rebuild_nav_grid_c`, `detect_frontiers`, `get_occupancy_stats`)
-- [ ] Pre-allocate reusable 1D ray-projection working buffers and `cdef _project_depth_c` (`nogil`)
-- [ ] Re-profile pipeline and verify latency speedup + bit-exact `get_occupancy_stats()` parity vs. Phase 1 baseline
-- [ ] Add `route_waypoints` overlay to `save_nav_debug_png` and toggleable live telemetry + mini-map overlay to `--watch`
-- [ ] Author `docs/ALGORITHMS.md` with complexity analysis, memory footprint, cache locality, and measured runtimes
-- [ ] Update `correction.md`/`STATUS.md`, commit & push Phase 3 deliverables
+- [x] Implement active explored bounding-box tracking and bounded scans (`_rebuild_nav_grid_c`, `detect_frontiers`, `get_occupancy_stats`)
+- [x] Pre-allocate reusable 1D ray-projection working buffers and `cdef _project_depth_c` (`nogil`)
+- [x] Re-profile pipeline and verify latency speedup + bit-exact `get_occupancy_stats()` parity vs. Phase 1 baseline
+- [x] Add `route_waypoints` overlay to `save_nav_debug_png` and toggleable live telemetry + mini-map overlay to `--watch`
+- [x] Author `docs/ALGORITHMS.md` with complexity analysis, memory footprint, cache locality, and measured runtimes
+- [x] Update `correction.md`/`STATUS.md`, commit & push Phase 3 deliverables
 
 ### Dependencies
 - Phase 2 completed (`doom_lab/visualization.py`, `doom_lab/cli.py`, `_rebuild_nav_grid_c` in place).
@@ -239,10 +239,19 @@ Eliminate full-`320x320` grid scan overhead and per-tic working-buffer allocatio
 ### Risks
 - Off-by-one margin in active bounding box could miss 1-cell inflation or frontier neighbors — mitigated by using `±2` cell margin and verifying parity in Phase 4 unit tests.
 
+### Verified Phase 3 Results (`2026-12-26`, `freedoom2.wad`, `MAP01`, `160x120`, `500` steps)
+- `build_nav_grid`: `0.3606 ms → 0.0436 ms` (**`8.3×`**, explore) / `0.4138 ms → 0.0495 ms` (**`8.4×`**, route).
+- `detect_frontiers`: `0.3652 ms → 0.0497 ms` (**`7.3×`**, explore) / `0.4177 ms → 0.0567 ms` (**`7.4×`**, route).
+- `update_occupancy_map`: `0.4361 ms → 0.0973 ms` (**`4.5×`**, explore) / `0.5033 ms → 0.0909 ms` (**`5.5×`**, route).
+- `total_pipeline_step`: `0.5160 ms → 0.1584 ms` (**`3.3×`**, explore) / `0.5785 ms → 0.1429 ms` (**`4.0×`**, route; `0.50%` of `28.571 ms` tic budget).
+- `--route run1.csv` Skill 2 tuning (`1000..1004`): `5/5` (`100%`) exits, `650.0` mean tics, `96.6` HP, `6.0` dmg, **`0.182 ms/step`** mean (`0.363 ms` p95) vs `0.604 ms` Phase 1 (**`3.3×`**).
+- `--route run1.csv` Skill 2 validation (`3000..3004`): `5/5` (`100%`) exits, `677.0` mean tics, `96.4` HP, `5.6` dmg, **`0.210 ms/step`** mean (`0.565 ms` p95) vs `0.492 ms` Phase 1 (**`2.3×`**).
+- Caught & fixed `nogil` memoryview coercion access violation in `project_depth_to_world()` by binding typed memoryviews before entering `with nogil:`.
+
 ### Progress
-- Completed: 0/6 tasks
-- Status: Not started
-- Remaining work: Full Phase 3 implementation and verification.
+- Completed: 6/6 tasks
+- Status: Complete
+- Remaining work: None (proceeding to Phase 4).
 
 ---
 
