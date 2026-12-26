@@ -234,3 +234,101 @@ def _create_watch_display(display_size=(800, 600), title="THE DOOM LAB — Watch
     pygame.display.set_caption(title)
     pacer = _FramePacer(DOOM_TIC_FPS)
     return pygame, screen, pacer
+
+
+def render_watch_overlay(
+    pg,
+    screen,
+    nav_grid: np.ndarray,
+    gx: int,
+    gy: int,
+    angle_deg: float,
+    diag: dict,
+    game_vars: np.ndarray,
+    skill: int,
+    tic: int,
+    step_ms: float,
+    font=None,
+    path=None,
+    goal=None,
+    minimap_px: int = 160,
+    minimap_radius_cells: int = 40,
+):
+    """Draw a compact translucent telemetry strip (top-left) and live occupancy mini-map (top-right)."""
+    sw, sh = screen.get_size()
+    if font is None:
+        font = pg.font.SysFont("consolas", 14)
+
+    # Top-left translucent telemetry panel
+    mode = diag.get("mode", "explore").upper()
+    goal_kind = diag.get("goal_kind", "none")
+    if mode == "ROUTE":
+        wp_i = diag.get("route_wp_index", 0)
+        wp_n = diag.get("route_num_waypoints", 0)
+        rejoin_tag = " [REJOIN]" if diag.get("route_rejoining") else ""
+        door_tag = " [DOOR]" if diag.get("route_door_state", 0) > 0 else ""
+        nav_line = f"WP {wp_i}/{wp_n}{rejoin_tag}{door_tag}"
+    else:
+        nav_line = f"Goal: {goal_kind} | Frontiers: {diag.get('frontier_count', 0)}"
+
+    smooth_tag = " SMOOTH" if diag.get("smooth_mode") else ""
+    hp = int(round(float(game_vars[0]))) if len(game_vars) > 0 else 0
+    ammo = int(round(float(game_vars[1]))) if len(game_vars) > 1 else 0
+    kills = int(round(float(game_vars[5]))) if len(game_vars) > 5 else 0
+    lines = [
+        f"THE DOOM LAB  [{mode}{smooth_tag}]  Skill {skill}",
+        f"Tic {tic} ({tic / DOOM_TIC_FPS:.1f}s)  |  CPU {step_ms:.2f} ms/step",
+        f"HP {hp}  |  Ammo {ammo}  |  Kills {kills}",
+        f"{nav_line}  (Tab: toggle HUD)",
+    ]
+    pad = 8
+    line_h = font.get_linesize()
+    panel_w = max(font.size(ln)[0] for ln in lines) + pad * 2
+    panel_h = len(lines) * line_h + pad * 2
+    panel = pg.Surface((panel_w, panel_h), pg.SRCALPHA)
+    panel.fill((16, 18, 24, 185))
+    pg.draw.rect(panel, (255, 77, 46, 210), panel.get_rect(), width=1)
+    for i, ln in enumerate(lines):
+        color = (244, 246, 250) if i > 0 else (255, 110, 72)
+        surf = font.render(ln, True, color)
+        panel.blit(surf, (pad, pad + i * line_h))
+    screen.blit(panel, (10, 10))
+
+    # Top-right cropped live occupancy mini-map
+    gh, gw = nav_grid.shape
+    r = minimap_radius_cells
+    x0 = max(0, min(gw - 2 * r, gx - r))
+    y0 = max(0, min(gh - 2 * r, gy - r))
+    x1 = min(gw, x0 + 2 * r)
+    y1 = min(gh, y0 + 2 * r)
+    sub = nav_grid[y0:y1, x0:x1]
+    clipped = np.clip(sub, 0, len(NAV_PALETTE) - 1)
+    rgb = NAV_PALETTE[clipped[::-1, :]]
+    sub_h, sub_w = rgb.shape[:2]
+    mm_surf = pg.image.frombuffer(np.ascontiguousarray(rgb), (sub_w, sub_h), "RGB")
+    mm_surf = pg.transform.scale(mm_surf, (minimap_px, minimap_px))
+
+    def _to_mm(cgx, cgy):
+        mx = int(round((cgx - x0) * (minimap_px / float(max(1, sub_w)))))
+        my = int(round(((sub_h - 1) - (cgy - y0)) * (minimap_px / float(max(1, sub_h)))))
+        return mx, my
+
+    if path and len(path) >= 2:
+        pts = [_to_mm(px, py) for px, py in path if x0 <= px < x1 and y0 <= py < y1]
+        if len(pts) >= 2:
+            pg.draw.lines(mm_surf, (210, 40, 220), False, pts, 2)
+    if goal is not None and x0 <= goal[0] < x1 and y0 <= goal[1] < y1:
+        pg.draw.circle(mm_surf, (255, 225, 0), _to_mm(goal[0], goal[1]), 3)
+
+    pmx, pmy = _to_mm(gx, gy)
+    pg.draw.circle(mm_surf, (235, 35, 55), (pmx, pmy), 4)
+    rad = math.radians(angle_deg)
+    ax = int(round(pmx + math.cos(rad) * 10))
+    ay = int(round(pmy - math.sin(rad) * 10))
+    pg.draw.line(mm_surf, (235, 35, 55), (pmx, pmy), (ax, ay), 2)
+
+    mm_x = sw - minimap_px - 10
+    mm_y = 10
+    pg.draw.rect(screen, (255, 77, 46), (mm_x - 2, mm_y - 2, minimap_px + 4, minimap_px + 4), width=1)
+    screen.blit(mm_surf, (mm_x, mm_y))
+    return font

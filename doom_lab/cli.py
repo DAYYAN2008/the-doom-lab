@@ -32,7 +32,7 @@ from .evaluation import (
     summarize_benchmark_results,
 )
 from .route import load_route_from_csv
-from .visualization import _create_watch_display, save_nav_debug_png
+from .visualization import _create_watch_display, render_watch_overlay, save_nav_debug_png
 
 
 def _resolve_episode_record_path(record_path, ep_idx, total_episodes):
@@ -117,6 +117,8 @@ def run_agent(
     pg = None
     pg_screen = None
     pacer = None
+    show_overlay = not no_overlay
+    overlay_font = None
     if watch:
         window_visible = False
         frame_skip = 1
@@ -184,6 +186,8 @@ def run_agent(
                         ):
                             user_closed = True
                             break
+                        if event.type == pg.KEYDOWN and event.key == pg.K_TAB:
+                            show_overlay = not show_overlay
                     if user_closed:
                         break
 
@@ -211,6 +215,7 @@ def run_agent(
                     )
                 )
 
+                t_step0 = time.perf_counter()
                 if not map_reset:
                     agent_logic.reset_occupancy_map(float(game_vars[2]), float(game_vars[3]))
                     map_reset = True
@@ -237,6 +242,7 @@ def run_agent(
                 action = agent_logic.decide_action(
                     logic_screen, logic_depth, logic_labels_buf, game_vars, step, logic_labels_meta
                 )
+                step_ms = (time.perf_counter() - t_step0) * 1000.0
                 if len(action) != len(AGENT_BUTTONS):
                     raise ValueError(
                         f"Action length mismatch: got {len(action)}, expected {len(AGENT_BUTTONS)}"
@@ -250,6 +256,25 @@ def run_agent(
                     if (w, h) != watch_display_size:
                         frame_surf = pg.transform.scale(frame_surf, watch_display_size)
                     pg_screen.blit(frame_surf, (0, 0))
+                    if show_overlay:
+                        diag = agent_logic.get_agent_diagnostics()
+                        pstate = agent_logic.get_planner_debug_state()
+                        overlay_font = render_watch_overlay(
+                            pg,
+                            pg_screen,
+                            agent_logic.get_nav_grid(),
+                            gx,
+                            gy,
+                            last_angle,
+                            diag,
+                            game_vars,
+                            skill,
+                            last_tic,
+                            step_ms,
+                            font=overlay_font,
+                            path=pstate["path"],
+                            goal=pstate["goal"],
+                        )
                     pg.display.flip()
                     if step % 5 == 0:
                         smooth_tag = " | SMOOTH" if smooth else ""
