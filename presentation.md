@@ -56,7 +56,7 @@
 - **THE DOOM LAB:** A real-time, deterministic AI agent for *Freedoom: Phase 2* (`MAP01`) built in ViZDoom + Cython.
 - **No RL, no trained model:** Built entirely from geometry, occupancy mapping, A* search, and state machines.
 - **Honest sensor scope:** Reads ViZDoom depth, game variables, and object labels; `--route` follows a path recorded from a human run.
-- **Result:** Completes `MAP01` in ~20–24 game seconds across Skills 1–4 (`95–100%` exit rate) with sub-frame compute latency.
+- **Result:** Completes `MAP01` in ~19–24 game seconds across Skills 1–4 (`100%` on fresh Phase 4 `n=10`/skill held-out seeds; `95–100%` on historical `n=20`/skill validation) with **sub-millisecond (`0.14–0.40 ms`)** CPU decision latency.
 
 ### Visual to Use
 - **Hero full-bleed dark visual** using `presentation_assets/map01_annotated_debug_map.png` on the right half (slightly framed with a thin `#FF4D2E` border) and bold title + subtitle on the left half.
@@ -65,7 +65,7 @@
 - Welcome everyone. Today we are presenting *The Doom Lab* — an autonomous game agent built for *Freedoom: Phase 2* `MAP01` using ViZDoom and compiled Cython.
 - Right up front, we want to be completely transparent about what this system is and is not: there is no reinforcement learning and no trained neural network here. Every decision comes from classical robotics algorithms — depth projection, 2D occupancy mapping, A* pathfinding, and explicit combat and door state machines.
 - We also want to be transparent about inputs: the agent reads ViZDoom's depth buffer, exact game variables, and engine-provided object labels, and in its `--route` mode it follows a simplified path recorded from a single human run.
-- **Code provenance (notes only):** Entry point `main.py` (`run_agent`, `run_benchmark`, `run_manual`); compiled Cython core `agent_logic.pyx` (`decide_action`, `update_occupancy_map`); build config `setup.py`.
+- **Code provenance (notes only):** Modular package `doom_lab/` (`cli.py`, `environment.py`, `config.py`, `route.py`, `evaluation.py`, `visualization.py`) with `main.py` compatibility facade; compiled Cython core `agent_logic.pyx` (`decide_action`, `update_occupancy_map`); build config `setup.py` + `pyproject.toml`.
 
 ---
 
@@ -276,10 +276,10 @@ stateDiagram-v2
 ## Slide 10 — Results: `--route` Agent Beats Human Speed by 2–3× Across Skills 2–4
 
 ### On-Slide Bullets
-- **Faster & more consistent (Skills 2–4):** On `MAP01`, `--route` finishes in **20.3–23.9 s** vs **46.1–68.3 s** for human play, with **95–100%** completion vs **40–100%** for human play.
-- **Every human attempt counted:** Human Skill 4 had **3 deaths in 5 attempts** (`2/5 = 40%` exits; `15.0` mean HP across all 5 runs), compared to **`19/20` (`95%`)** for the agent.
-- **Nightmare! (Skill 5) remains hard:** Agent survives `6/20` (`30%`, `14` deaths, `0` timeouts) due to fast/respawning hitscanners (no human Skill 5 runs recorded).
-- **Sub-frame compute latency (not human reaction time):** `0.535 ms` mean / `0.713 ms` p95 (`seeds 2000–2019`, `STATUS.md`) and `3.272 ms` mean / `5.689 ms` p95 (fresh `seeds 3000–3004` run) — well within Doom's `28.57 ms` tic budget.
+- **Faster & more consistent (Skills 2–4):** On `MAP01`, `--route` finishes in **19.3–24.1 s** (`10/10` on fresh Phase 4 held-out `3000–3009`) vs **46.1–68.3 s** for human play, with **40–100%** human completion (`2/5` on Skill 4).
+- **Every human attempt counted:** Human Skill 4 had **3 deaths in 5 attempts** (`2/5 = 40%` exits; `15.0` mean HP across all 5 runs), compared to **`10/10` (`100%`)** on fresh Phase 4 `3000–3009` and **`19/20` (`95%`)** on historical `3000–3019`.
+- **Nightmare! (Skill 5) remains hard:** Agent survives **`4/10` (`40%`)** on fresh Phase 4 `3000–3009` (`6` deaths, `0` timeouts; historical `6/20 = 30%` on `3000–3019`) due to fast/respawning hitscanners (no human Skill 5 runs recorded).
+- **Sub-millisecond CPU latency (not human reaction time):** After Phase 3 active-bounds optimization, `total_pipeline_step` dropped **`3.3–4.0×`** to **`0.143–0.158 ms/step`** (`0.189–0.400 ms/step` across full Phase 4 benchmark suites) — **`0.5–1.4%`** of Doom's `28.57 ms` tic budget.
 
 ### Visual to Use
 - **Grouped Bar Chart (Completion % and Mean Exit Time in Game Seconds)** + **Compact Data Tables** below (build charts in Canva directly from these exact numbers):
@@ -305,9 +305,11 @@ stateDiagram-v2
 
 | Mode & Dataset | Seeds & Sample (`n`) | Mean Latency | Median Latency | p95 Latency | Share of 35 FPS Tic (`28.57 ms`) |
 |---|---|---|---|---|---|
-| `--route` (`STATUS.md` Part 6) | `2000–2019` (`n = 20`) | `0.535 ms` | `0.507 ms` | `0.713 ms` | `1.9%` (mean) |
-| Exploration + `--exit` (`STATUS.md` Part 4) | `1000–1004` (`n = 5`) | `0.630 ms` | `0.518 ms` | `1.059 ms` | `2.2%` (mean) |
-| `--route` (fresh verification run) | `3000–3004` (`n = 5`) | `3.272 ms` | `2.898 ms` | `5.689 ms` | `11.5%` (mean) |
+| `--route` (Phase 3 Profile, active bounds) | `1000` (`500` steps) | **`0.143 ms`** | **`0.114 ms`** | **`0.313 ms`** | **`0.5%`** (mean) |
+| Exploration (Phase 3 Profile, active bounds) | `1000` (`500` steps) | **`0.158 ms`** | **`0.127 ms`** | **`0.367 ms`** | **`0.6%`** (mean) |
+| `--route` (Phase 4 Benchmark, tuning) | `1000–1004` (`n = 5`) | **`0.189 ms`** | `0.151 ms` *(p3)* | **`0.365 ms`** | **`0.7%`** (mean) |
+| `--route` (Phase 4 Benchmark, held-out) | `3000–3009` (`n = 10`) | **`0.247 ms`** | — | **`0.800 ms`** | **`0.9%`** (mean) |
+| `--route` (Historical `STATUS.md` Part 6) | `2000–2019` (`n = 20`) | `0.535 ms` | `0.507 ms` | `0.713 ms` | `1.9%` (mean) |
 
 ### Speaker Notes
 - Here are our head-to-head results on `MAP01`, comparing human attempts from `human_results.csv` against our `--route` agent across all five Doom skills. All times are converted to game seconds by dividing tics by 35, and every human attempt is counted — including deaths.
@@ -322,17 +324,17 @@ stateDiagram-v2
 ## Slide 11 — Limitations and Future Work: Unseen Maps, Nightmare!, and Perception
 
 ### On-Slide Bullets
-- **Unseen maps (Exploration `0/5` exits on `MAP01`):** Exploration mode achieves `0/5` deaths and maps `6,514` cells, but waist-high open windows in the central hall look like open space at eye level — needs vertical depth-step sill detection.
-- **Nightmare! survival (`6/20` exits):** Fast, respawning hitscanners overwhelm linear route pushing; needs cover-aware peaking, weapon-switching logic, and fixing rare pit-rejoin loops (`wp[36–40]`, `seed 3014`).
-- **Sensor assumptions:** Currently relies on ViZDoom object labels (`state.labels`) and a human-recorded route (`--route`) for exits — future work can replace labels with lightweight vision and generalize door/switch discovery.
-- **Grid scan speed:** Bounding `build_nav_grid()` and `detect_frontiers()` to the active explored box instead of scanning all `320×320` cells will cut compute latency further.
+- **Unseen maps (Exploration `0/5` on `MAP01`, `0/3` on `MAP02`):** Survives `100%` (`0` deaths) with `0.23%–0.47%` raw occupancy conflicts; Phase 2 added vertical sill detection and continuous yaw steering, yet autonomous door/switch discovery remains future work.
+- **Nightmare! survival (`4/10` on fresh `3000–3009`):** Phase 2 resolved the `wp[36..40]` pit-rejoin loop (`seed 3014`: `45 → 5` stalls, escaping past Door 2), but respawning hitscanners still overwhelm linear pushing — needs cover-seeking combat & weapon switching.
+- **Sensor assumptions:** Currently relies on ViZDoom object labels (`state.labels`) and a human-recorded route (`--route`) for exits — future work can replace labels with lightweight vision and generalize switch discovery.
+- **Achieved in Phase 3 & 4:** Active explored bounding-box scans cut `build_nav_grid` by **`8.3–8.4×`** and total step latency by **`3.3–4.0×`** (`0.14–0.16 ms/step`); `23` automated unit/integration tests and GitHub Actions CI are now in place.
 
 ### Visual to Use
 - **4-quadrant Roadmap Grid** on dark cards with `#FF4D2E` numbered badges (`01`–`04`):
-  1. **Unseen Maps** — Vertical depth-profile window-sill detector (`below-horizon wall + eye-level open`) for zero-trial exploration.
-  2. **Nightmare! Survival** — Cover-seeking combat & pit-rejoin fix (`wp[36–40]`).
-  3. **Faster Grid Scans** — Active bounding-box scans in Cython (`< 0.35 ms/step`).
-  4. **Less Engine Reliance** — Autonomous switch/door discovery + optional vision/RL hybrid.
+  1. **Unseen Maps** — Autonomous door/exit switch discovery beyond `MAP01`/`MAP02` mapping (`0.23%` conflicts).
+  2. **Nightmare! Survival** — Cover-seeking combat & weapon switching (pit-rejoin loop fixed in Phase 2).
+  3. **Hybrid / Vision-Only** — Replace engine labels with lightweight RGB detection or residual RL combat.
+  4. **Cython Encapsulation** — Convert module globals to a `cdef class` for parallel multi-agent rollouts.
 
 ### Speaker Notes
 - We want to close with an honest look at what still breaks and what comes next.
