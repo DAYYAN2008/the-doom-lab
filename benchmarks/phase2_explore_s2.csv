@@ -1,0 +1,7 @@
+mode,skill,seed,outcome,tics,hp,kills,damage_taken
+benchmark,2,1000,timeout,3501,102.0,3,0.0
+benchmark,2,1001,timeout,3501,103.0,3,0.0
+benchmark,2,1002,timeout,3501,104.0,1,0.0
+benchmark,2,1000,timeout,3501,101.0,4,0.0
+benchmark,2,1001,timeout,3501,104.0,1,0.0
+benchmark,2,1002,timeout,3501,101.0,4,0.0

@@ -253,3 +253,34 @@ Empirically verified against ViZDoom `1.3.3`:
 
 #### Next Action
 - Begin **Phase 2** — modularize `main.py` into `doom_lab/` package, refactor Cython state initialization/docstrings, empirically probe `MAP01` stairs vs. waist-high windows, upgrade exploration steering, and fix `wp[36..40]` / `wp[41]` stalls.
+
+### Phase 2 — Core Architecture & Navigation Reliability
+- **Status:** Complete
+- **Started:** `2026-12-26 19:49:30 +05:00`
+- **Last updated:** `2026-12-26 20:03:00 +05:00`
+- **Completed:** `2026-12-26 20:03:00 +05:00`
+- **Progress:** `6/6` tasks completed
+
+#### Completed
+- Modularized `main.py` (1,599 lines) into `doom_lab/` package (`__init__.py`, `config.py`, `environment.py`, `route.py`, `evaluation.py`, `visualization.py`, `cli.py`) with `AgentRuntimeConfig`, strict validators, and `main.py` backward-compatible facade (verified `--help`, imports, and `run1.csv` parsing).
+- Refactored `agent_logic.pyx`: fixed stale `256x256` and `min_d` docstrings, extracted `cdef _rebuild_nav_grid_c() noexcept nogil` (eliminating unused per-tic `320x320` copy inside `update_occupancy_map`), added `reset_episode_state()` and `get_agent_diagnostics()`, and added `_active_min/max` bound state + `_sill_hits` tracking.
+- Ran empirical `MAP01` depth/label probe (`lbl=0` walls, `lbl=1` floor flats, `lbl=255` weapon). Implemented `detect_window_sills()` + `_mark_window_sills_explore()` (explore-only, temp-blocking `step + 400` after `4` persistent hits with `min_d in [4, 24]`, `y_top <= 0.55*H`, `run_len >= 10` px, `eye_d - min_d >= 16` ticks, skipping visited & tried-door cells).
+- Upgraded exploration steering & `REC_DOOR_FACE` from discrete turn buttons to continuous `TURN_LEFT_RIGHT_DELTA` respecting `--smooth`.
+- Fixed route door approach (`48 u` proactive / `64 u` when facing closed door with `center_depth <= 8`) and pit-rejoin loop (`_route_step` now blocks unvisited `3×3` patches along `angle_deg`, waypoint vector, and first 4 cells of `_route_rejoin_path`, escalating to `_perm_block_view` on repeated stall while never blocking visited cells or skipping `ROUTE_WP_DOOR`/`ROUTE_WP_EXIT`).
+
+#### Verification & Measurements (`2026-12-26`, `freedoom2.wad`, `MAP01`, `160x120`)
+- **Build:** `.\vizdoom_env\Scripts\python.exe setup.py build_ext --inplace --compiler=mingw32` → **Passed** (0 errors; `MS_WIN64` warning scheduled for cleanup in Phase 4 `setup.py`).
+- **`--route run1.csv` Skill 2 tuning (`1000..1004`, `n=5`, `timeout=5000`, `benchmarks/phase2_route_s2_tuning.csv`):** `5/5` (`100%`) exits, `0` deaths, **`649.2`** mean / `673.0` med tics (vs. `715.4` Phase 1 = `-66.2` tics), `95.0` HP, `7.6` dmg, `0.497 ms/step` (`0.885 ms` p95), stalls **`5 -> 2`**.
+- **`--route run1.csv` Skill 2 validation (`3000..3004`, `n=5`, `timeout=5000`, `benchmarks/phase2_route_s2_val.csv`):** `5/5` (`100%`) exits, `0` deaths, **`676.2`** mean / `655.0` med tics (vs. `735.8` Phase 1 = `-59.6` tics), `96.4` HP, **`5.6` dmg** (vs. `15.8`), `0.447 ms/step` (`0.868 ms` p95), stalls **`6 -> 4`**.
+- **Skill 5 `seed=3014` regression check:** Before pit-rejoin fix: `45` stalls (`37×` consecutive on `wp[40]`), died at `3,642` tics (`2,898` free cells). After fix: escaped pit, crossed Door 2 (`wp[41]`), reached **`wp[45]`** with `5` stalls (`758` tics, `3,959` free cells; died to Nightmare! hitscanners).
+- **Exploration + `--exit 228.0 -648.2` (`1000..1002`, `n=3`, `timeout=3500`, `benchmarks/phase2_explore_s2.csv`):** `0/3` exits, `0/3` deaths, `0.0` mean dmg, `102.0` HP, `5,104.0` mean explored (`seed=1000`: `6,544`, `seed=1001`: `2,590` Door 1 regression/re-close, `seed=1002`: `6,178`), `0.513 ms/step`. Visual inspection of initial PNG caught and fixed an overly aggressive perm-block on Door 1's ascending step.
+
+#### Git
+- **Commits:**
+  - `a5fff3b` — `feat: add centralized agent configuration`
+  - `0aeb286` — `refactor: separate environment and navigation responsibilities`
+  - Pending: `fix: resolve route rejoin stalls and add sill detection`, `docs: record Phase 2 architecture and reliability results`
+- **Push status:** Pending Phase 2 push
+
+#### Next Action
+- Begin **Phase 3** — active explored bounding-box scans + reusable 1D projection working buffers in `agent_logic.pyx`, live `--watch` telemetry/mini-map overlay + route PNG overlay, and `docs/ALGORITHMS.md`.

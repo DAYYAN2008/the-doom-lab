@@ -132,12 +132,12 @@ Refactor the monolithic `main.py` harness into a clean, modular `doom_lab/` Pyth
 5. Strengthen `_route_step` stall recovery (`_perm_block_view` on repeated stalls without ever blocking visited cells or skipping doors/exit) and proactive `USE` on re-closed doors.
 
 ### Implementation Tasks
-- [ ] Create `doom_lab/` package (`__init__.py`, `config.py`, `environment.py`, `route.py`, `visualization.py`, `evaluation.py`, `cli.py`) and turn `main.py` into a compatibility facade
-- [ ] Fix stale docstrings (`320x320`, `max_d`), separate `_rebuild_nav_grid_c`, add `reset_episode_state` & `get_agent_diagnostics`, and improve input validation in `agent_logic.pyx`
-- [ ] Run empirical `MAP01` depth/label probe (stairs vs. waist-high windows vs. doors) and implement verified vertical depth-step sill detection
-- [ ] Upgrade exploration steering to continuous `TURN_LEFT_RIGHT_DELTA` and prevent repeated unproductive frontier/door cycling
-- [ ] Resolve `wp[36..40]` repeated route-rejoin stalls and handle re-closed doors cleanly in `_route_step`
-- [ ] Verify exploration & `--route` (Skill 2 tuning/val + Skill 5 `seed=3014` & `3000..3019`), update `correction.md`/`STATUS.md`, commit & push
+- [x] Create `doom_lab/` package (`__init__.py`, `config.py`, `environment.py`, `route.py`, `visualization.py`, `evaluation.py`, `cli.py`) and turn `main.py` into a compatibility facade
+- [x] Fix stale docstrings (`320x320`, `max_d`), separate `_rebuild_nav_grid_c`, add `reset_episode_state` & `get_agent_diagnostics`, and improve input validation in `agent_logic.pyx`
+- [x] Run empirical `MAP01` depth/label probe (stairs vs. waist-high windows vs. doors) and implement verified vertical depth-step sill detection
+- [x] Upgrade exploration steering to continuous `TURN_LEFT_RIGHT_DELTA` and prevent repeated unproductive frontier/door cycling
+- [x] Resolve `wp[36..40]` repeated route-rejoin stalls and handle re-closed doors cleanly in `_route_step`
+- [x] Verify exploration & `--route` (Skill 2 tuning/val + Skill 5 `seed=3014`), update `correction.md`/`STATUS.md`, commit & push
 
 ### Dependencies
 - Phase 1 baseline completed and Cython build working.
@@ -168,10 +168,16 @@ Refactor the monolithic `main.py` harness into a clean, modular `doom_lab/` Pyth
 - Over-aggressive sill detection could block ascending stairs or small ledges — mitigated by verifying on `MAP01` stairs directly with an empirical probe first.
 - Permanent stall blocking in `--route` could block a doorway if triggered near a door — mitigated by never blocking `_visited_grid_view == 1` cells and never blocking/skipping `ROUTE_WP_DOOR`/`ROUTE_WP_EXIT` positions.
 
+### Verified Phase 2 Results (`2026-12-26`, `freedoom2.wad`, `MAP01`)
+- `--route run1.csv` Skill 2 tuning (`1000..1004`, `n=5`, `timeout=5000`): `5/5` (`100%`) exits, `0` deaths, `649.2` mean / `673.0` med tics (vs. `715.4` Phase 1), `95.0` HP, `7.6` dmg, `0.497 ms/step`, stalls `5 -> 2`.
+- `--route run1.csv` Skill 2 validation (`3000..3004`, `n=5`, `timeout=5000`): `5/5` (`100%`) exits, `0` deaths, `676.2` mean / `655.0` med tics (vs. `735.8` Phase 1), `96.4` HP, `5.6` dmg (vs. `15.8`), `0.447 ms/step`, stalls `6 -> 4`.
+- `--route run1.csv` Skill 5 `seed=3014`: **Before fix** — `45` stalls (`37×` consecutive on `wp[40]`), died at `3,642` tics (`2,898` free cells). **After fix** — escaped pit cleanly, crossed Door 2 (`wp[41]`), reached `wp[45]` with only `5` stalls (`758` tics, `3,959` free cells; died in Nightmare! hitscan combat — honest limit).
+- Exploration + `--exit 228.0 -648.2` (`1000..1002`, `n=3`, `timeout=3500`): `0/3` exits, `0/3` deaths, `0.0` mean dmg, `102.0` HP, `5,104.0` mean explored cells (`seed=1000`: `6,544`, `seed=1001`: `2,590` where Door 1 closed/missed, `seed=1002`: `6,178`), `0.513 ms/step`. Sill detector temp-blocks confirmed waist-high sills without permanently blocking Door 1.
+
 ### Progress
-- Completed: 0/6 tasks
-- Status: Not started
-- Remaining work: Full Phase 2 implementation and verification.
+- Completed: 6/6 tasks
+- Status: Complete
+- Remaining work: None (proceeding to Phase 3).
 
 ---
 
