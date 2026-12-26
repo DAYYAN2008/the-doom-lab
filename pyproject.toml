@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68", "Cython>=3.0", "numpy>=1.26"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "the-doom-lab"
+version = "1.0.0"
+description = "Classical robotics, occupancy mapping, A* pathfinding, and deterministic combat agent for ViZDoom (Freedoom2)."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [{ name = "DAYYAN2008" }]
+keywords = ["vizdoom", "doom", "cython", "astar", "occupancy-grid", "robotics", "game-ai"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Education",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Cython",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = ["numpy>=1.26"]
+
+[project.optional-dependencies]
+vizdoom = ["vizdoom>=1.2"]
+watch = ["pygame-ce>=2.4"]
+dev = ["Cython>=3.0", "pytest>=7.4", "build>=1.0"]
+
+[project.urls]
+Repository = "https://github.com/DAYYAN2008/the-doom-lab"
+
+[project.scripts]
+doom-lab = "doom_lab.cli:main"
+
+[tool.setuptools]
+packages = ["doom_lab"]
+py-modules = ["main"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

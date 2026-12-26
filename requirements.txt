@@ -1,0 +1,6 @@
+# Core runtime & build dependencies for THE DOOM LAB
+numpy>=1.26
+Cython>=3.0
+setuptools>=68
+vizdoom>=1.2
+pygame-ce>=2.4
