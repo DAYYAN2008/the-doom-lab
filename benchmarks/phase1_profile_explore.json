@@ -1,0 +1,156 @@
+[
+  {
+    "map": "map01",
+    "skill": 2,
+    "seed": 1000,
+    "resolution": "160x120",
+    "mode": "explore",
+    "steps_run": 500,
+    "grid_size": 320,
+    "static_grid_bytes_est": 8089600,
+    "occupancy_stats": {
+      "free_cells": 1046,
+      "raw_occupied_cells": 300,
+      "inflated_cells": 275,
+      "occupied_cells": 575,
+      "unknown_cells": 100779,
+      "visited_cells": 148,
+      "visited_raw_occ_conflicts": 0
+    },
+    "timings": {
+      "downscale_buffers_for_logic": {
+        "count": 500,
+        "mean_ms": 0.013329199944564607,
+        "median_ms": 0.011399999493733048,
+        "p95_ms": 0.026199999592790846,
+        "max_ms": 0.07190000178525224
+      },
+      "project_depth_to_world": {
+        "count": 500,
+        "mean_ms": 0.0206101999283419,
+        "median_ms": 0.01694999991741497,
+        "p95_ms": 0.035445000321487855,
+        "max_ms": 0.347400000464404
+      },
+      "update_occupancy_map": {
+        "count": 500,
+        "mean_ms": 0.4360763999284245,
+        "median_ms": 0.4153499994572485,
+        "p95_ms": 0.7122650022211018,
+        "max_ms": 1.5622999999322928
+      },
+      "build_nav_grid": {
+        "count": 500,
+        "mean_ms": 0.36057580001215683,
+        "median_ms": 0.2695499988476513,
+        "p95_ms": 0.6495400015410269,
+        "max_ms": 1.0010000005422626
+      },
+      "detect_frontiers": {
+        "count": 500,
+        "mean_ms": 0.3652295999418129,
+        "median_ms": 0.31459999991056975,
+        "p95_ms": 0.5820000005769543,
+        "max_ms": 2.61540000064997
+      },
+      "astar_path": {
+        "count": 500,
+        "mean_ms": 0.03684999996039551,
+        "median_ms": 0.02655000025697518,
+        "p95_ms": 0.0887349988261121,
+        "max_ms": 0.3408999982639216
+      },
+      "decide_action": {
+        "count": 500,
+        "mean_ms": 0.06268319996888749,
+        "median_ms": 0.02184999902965501,
+        "p95_ms": 0.4068099980941038,
+        "max_ms": 1.685799998085713
+      },
+      "total_pipeline_step": {
+        "count": 500,
+        "mean_ms": 0.5160193999618059,
+        "median_ms": 0.497650000397698,
+        "p95_ms": 0.9468199974435259,
+        "max_ms": 2.287899998918874
+      }
+    }
+  },
+  {
+    "map": "map01",
+    "skill": 2,
+    "seed": 1000,
+    "resolution": "800x600",
+    "mode": "explore",
+    "steps_run": 500,
+    "grid_size": 320,
+    "static_grid_bytes_est": 8089600,
+    "occupancy_stats": {
+      "free_cells": 867,
+      "raw_occupied_cells": 347,
+      "inflated_cells": 212,
+      "occupied_cells": 559,
+      "unknown_cells": 100974,
+      "visited_cells": 212,
+      "visited_raw_occ_conflicts": 6
+    },
+    "timings": {
+      "downscale_buffers_for_logic": {
+        "count": 500,
+        "mean_ms": 0.23372759998164838,
+        "median_ms": 0.19874999998137355,
+        "p95_ms": 0.4072599973369501,
+        "max_ms": 0.9776000006240793
+      },
+      "project_depth_to_world": {
+        "count": 500,
+        "mean_ms": 0.015662000070733484,
+        "median_ms": 0.011699999959091656,
+        "p95_ms": 0.028899998324050102,
+        "max_ms": 0.13930000204709359
+      },
+      "update_occupancy_map": {
+        "count": 500,
+        "mean_ms": 0.4093613999939407,
+        "median_ms": 0.3216499990230659,
+        "p95_ms": 0.6901450007717357,
+        "max_ms": 0.8903999987524003
+      },
+      "build_nav_grid": {
+        "count": 500,
+        "mean_ms": 0.3116574000741821,
+        "median_ms": 0.22449999960372224,
+        "p95_ms": 0.6198500001119099,
+        "max_ms": 1.313499997195322
+      },
+      "detect_frontiers": {
+        "count": 500,
+        "mean_ms": 0.3168779998450191,
+        "median_ms": 0.24680000024090987,
+        "p95_ms": 0.508124998123094,
+        "max_ms": 1.315400000748923
+      },
+      "astar_path": {
+        "count": 500,
+        "mean_ms": 0.02052699994237628,
+        "median_ms": 0.011100000847363845,
+        "p95_ms": 0.044205001722730224,
+        "max_ms": 2.1880999993300065
+      },
+      "decide_action": {
+        "count": 500,
+        "mean_ms": 0.063695600052597,
+        "median_ms": 0.014700000974698924,
+        "p95_ms": 0.34218499931739627,
+        "max_ms": 0.7049000014376361
+      },
+      "total_pipeline_step": {
+        "count": 500,
+        "mean_ms": 0.7102869999289396,
+        "median_ms": 0.6468000010499964,
+        "p95_ms": 1.2336749998212322,
+        "max_ms": 1.7853999997896608
+      }
+    }
+  }
+]

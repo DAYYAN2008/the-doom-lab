@@ -204,3 +204,52 @@ Empirically verified against ViZDoom `1.3.3`:
 # Run manual human-play mode with --skill 1-5, trajectory CSV (--log-csv), and unified summary CSV (--results-csv)
 .\vizdoom_env\Scripts\python.exe main.py --manual --skill 3 --seed 1000 --log-csv run1.csv --results-csv results.csv
 ```
+
+
+---
+
+## 8. Five-Phase Architecture, Performance & Portfolio Upgrade Log
+
+*(Historical Sections 1–7 above are preserved verbatim. All fresh timestamps, audit notes, measurements, and commit records from the five-phase upgrade are logged below.)*
+
+### Phase 1 — Repository Audit, Baseline & Planning
+- **Status:** Complete
+- **Started:** `2026-12-26 19:42:00 +05:00`
+- **Last updated:** `2026-12-26 19:49:00 +05:00`
+- **Completed:** `2026-12-26 19:49:00 +05:00`
+- **Progress:** `7/7` tasks completed
+
+#### Completed
+- Read and audited all repository documentation (`README.md`, `STATUS.md`, `presentation.md`), configs (`setup.py`, `.gitignore`, `.vscode/settings.json`), source code (`main.py` 1,599 lines, `agent_logic.pyx` 2,801 lines), and CSV datasets (`run1.csv`, `human_results.csv`, all 14 `human_s*.csv` files).
+- Discovered and fixed stale compiled Cython binary (`agent_logic.cp313-win_amd64.pyd` was dated `2026-12-05` exporting only `decide_action`); rebuilt in-place with MSYS2 MinGW-w64 GCC `15.2.0` against Python `3.13.14` (`numpy 2.5.5`, `Cython 3.3.2`, `vizdoom 1.3.3`, `setuptools 84.2.1`, `pygame-ce 2.5.8`). All 42 symbols exported (`GRID_SIZE == 320`, `(320, 320)` nav grid).
+- Identified and logged 9 doc/code/environment discrepancies in `correction.md` (including `3.11.0` vs `3.13.14`, `256x256` vs `320x320` docstrings, `min_d` vs `max_d` docstring, `-DMS_WIN64` redefinition warning, existing `_perm_block_view`/`_perm_blacklist_view` vs Open Problem #1 text, outdated 14-line `README.md`, and 1-to-1 `human_results.csv` verification).
+- Created `benchmarks/profile_pipeline.py` and updated `.gitignore` for temporary PNG/LMP/cache artifacts.
+- Authored complete five-phase roadmap in `correction.md`.
+- Preserved user's unstaged `.vscode/settings.json` and untracked `The Doom Lab – A rule-based ViZDoom agent on MAP01.pptx` untouched.
+
+#### Technical Decisions
+- Keep `main.py` as a backward-compatible facade when modularizing into `doom_lab/` during Phase 2.
+- Use stdlib `unittest.TestCase` for automated tests (compatible with both `python -m unittest discover` locally where `pytest` is absent and `pytest` in GitHub Actions CI).
+- Run ViZDoom profiling/benchmarks outside the Windows sandbox because Boost IPC message queues return `Access is denied` inside the sandbox.
+
+#### Baseline Build & Measurement Results (`2026-12-26`, `freedoom2.wad`, `MAP01`, `Skill 2`)
+- **Build command:** `.\vizdoom_env\Scripts\python.exe setup.py build_ext --inplace --compiler=mingw32` → **Passed** (1 harmless warning: `'MS_WIN64' redefined`).
+- **Stage profiler (`benchmarks/profile_pipeline.py`, `500` steps, `seed=1000`, `160x120` native):**
+  - Explore mode (`benchmarks/phase1_profile_explore.json`): `total_pipeline_step=0.5160 ms` mean (`0.9468 ms` p95); `update_occupancy_map=0.4361 ms`; **`build_nav_grid=0.3606 ms`** (~83% of mapping); **`detect_frontiers=0.3652 ms`**; `project_depth_to_world=0.0206 ms`; `astar_path=0.0368 ms`; `decide_action=0.0627 ms`.
+  - Route mode (`benchmarks/phase1_profile_route.json`): `total_pipeline_step=0.5785 ms` mean (`1.0392 ms` p95); `update_occupancy_map=0.5033 ms`; **`build_nav_grid=0.4138 ms`**; **`detect_frontiers=0.4177 ms`**; `project_depth_to_world=0.0181 ms`; `astar_path=0.0577 ms`; `decide_action=0.0593 ms`.
+  - `800x600 -> 160x120` downscale overhead: `0.2337 ms` (explore) / `0.3822 ms` (route).
+  - Static `320x320` working-array estimate: `7.71 MiB`.
+- **Fresh baseline benchmarks (`160x120`):**
+  - `--route run1.csv` tuning (`seeds 1000..1004`, `n=5`, `timeout=5000`, `benchmarks/phase1_baseline_route_s2_tuning.csv`): `5/5` (`100.0%`) exits, `0` deaths, `715.4` mean / `720.0` med tics, `94.2` HP, `6.4` kills, `9.6` dmg, `0.604 ms/step` mean (`1.277 ms` p95), `5` recoverable stalls (`wp[33]`, `wp[41]×3`, `wp[55]`).
+  - `--route run1.csv` held-out validation (`seeds 3000..3004`, `n=5`, `timeout=5000`, `benchmarks/phase1_baseline_route_s2_val.csv`): `5/5` (`100.0%`) exits, `0` deaths, `735.8` mean / `714.0` med tics, `89.6` HP, `6.4` kills, `15.8` dmg, `0.492 ms/step` mean (`1.009 ms` p95), `6` recoverable stalls (`wp[34]`, `wp[38]`, `wp[41]×2`, `wp[55]`, `wp[77]`).
+  - Exploration + `--exit 228.0 -648.2` (`seeds 1000..1002`, `n=3`, `timeout=3500`, `benchmarks/phase1_baseline_explore_s2.csv`): `0/3` exits, `0/3` deaths, `3/3` timeouts, `102.0` HP, `4.0` kills, `3.3` dmg, `6,310.7` explored cells (`4,452.0` free), `0.617 ms/step` mean (`1.242 ms` p95).
+
+#### Git
+- **Commits planned:**
+  1. `docs: add five-phase project improvement roadmap`
+  2. `docs: record architecture audit and baseline findings`
+- **Previous HEAD:** `6b00b4b`
+- **Push status:** Pending Phase 1 push
+
+#### Next Action
+- Begin **Phase 2** — modularize `main.py` into `doom_lab/` package, refactor Cython state initialization/docstrings, empirically probe `MAP01` stairs vs. waist-high windows, upgrade exploration steering, and fix `wp[36..40]` / `wp[41]` stalls.

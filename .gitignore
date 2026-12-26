@@ -6,3 +6,8 @@ build/
 *.so
 __pycache__/
 _vizdoom.ini
+benchmarks/*.png
+benchmarks/*.lmp
+.pytest_cache/
+*.egg-info/
+dist/
